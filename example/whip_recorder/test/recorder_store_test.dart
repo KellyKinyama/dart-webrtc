@@ -24,8 +24,7 @@ void main() {
 
   group('recordingFilename', () {
     test('formats with UTC timestamp', () {
-      final f = recordingFilename(
-          'cam', DateTime.utc(2026, 1, 2, 3, 4, 5));
+      final f = recordingFilename('cam', DateTime.utc(2026, 1, 2, 3, 4, 5));
       expect(f, 'cam_20260102T030405Z.ivf');
     });
   });
@@ -55,8 +54,7 @@ void main() {
 
     test('parses convention filenames and sorts newest first', () {
       File('${tmp.path}/cam_20990102T030405Z.ivf').writeAsBytesSync([1, 2]);
-      File('${tmp.path}/cam_20990103T030405Z.ivf')
-          .writeAsBytesSync([1, 2, 3]);
+      File('${tmp.path}/cam_20990103T030405Z.ivf').writeAsBytesSync([1, 2, 3]);
       File('${tmp.path}/not_video.txt').writeAsBytesSync([0]);
 
       final r = listRecordings(tmp);
@@ -104,7 +102,16 @@ void main() {
 
     test('rejects missing start code', () {
       final f = Uint8List.fromList([
-        0x00, 0x00, 0x00, 0xab, 0xcd, 0xef, 0x40, 0x01, 0xf0, 0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xab,
+        0xcd,
+        0xef,
+        0x40,
+        0x01,
+        0xf0,
+        0x00,
       ]);
       expect(Vp8KeyframeHeader.tryParse(f), isNull);
     });
@@ -134,8 +141,7 @@ void main() {
 
     test('resets on timestamp change', () {
       final r = Vp8Reassembler();
-      Uint8List rtp(int ts, bool marker, int payload) =>
-          Uint8List.fromList([
+      Uint8List rtp(int ts, bool marker, int payload) => Uint8List.fromList([
             0x80, marker ? 0x80 : 0x00, 0, 0, //
             (ts >> 24) & 0xFF, (ts >> 16) & 0xFF, //
             (ts >> 8) & 0xFF, ts & 0xFF, //

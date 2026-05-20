@@ -64,11 +64,9 @@ class AppSettings extends ChangeNotifier {
   /// `http://host:8080/whip?name=<camera>`.
   Uri get whipUri {
     final base = Uri.parse(serverUrl);
-    final basePath =
-        base.path.endsWith('/') ? '${base.path}whip' : '${base.path}/whip';
-    return base.replace(
-      path: basePath,
-      queryParameters: {'name': cameraName},
-    );
+    final basePath = base.path.endsWith('/')
+        ? '${base.path}whip'
+        : '${base.path}/whip';
+    return base.replace(path: basePath, queryParameters: {'name': cameraName});
   }
 }

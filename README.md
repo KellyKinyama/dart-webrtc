@@ -72,6 +72,53 @@ cd example/ion_style_sfu
 dart test
 ```
 
+### Walkie-talkie SFU + Flutter PTT client
+
+Push-to-talk multi-channel walkie-talkie built on top of
+`example/ion_style_sfu/`. Server adds in-memory user accounts
+(PBKDF2 + JWT), `/auth/register`, `/auth/login`, `/channels`, and a
+JWT-gated `/ws` upgrade. Flutter client (Android / iOS / macOS /
+Windows / Linux / Web) ships an auth screen, channel list, PTT screen
+with optional per-peer camera toggle (publisher renegotiation).
+
+```bash
+# server
+dart run example/ion_style_sfu/bin/walkie_sfu.dart \
+  --ip 0.0.0.0 --ws-port 7080 --announce-ip <public-ip>
+
+# client
+cd example/walkie_talkie_client
+flutter run
+```
+
+See [example/walkie_talkie_client/README.md](example/walkie_talkie_client/README.md).
+
+### WHIP recorder + security-camera Flutter client
+
+Cloud / on-prem video-recording pipeline: a pure-Dart WHIP ingest
+server that depacketizes VP8 RTP and writes each publisher session to
+its own `.ivf` file on disk, paired with a Flutter app that captures
+the device camera + microphone and publishes via WHIP. Intended for
+unattended security-camera deployments — drop a phone or tablet
+running the client at every site, point it at the recorder, done.
+
+```bash
+# server (writes IVF files to ./recordings)
+dart run example/whip_recorder/bin/whip_recorder.dart \
+  --ip 0.0.0.0 --token <secret> --out ./recordings
+
+# list / download recordings
+curl -H "Authorization: Bearer <secret>" http://<host>:8080/recordings
+
+# client
+cd example/security_camera_client
+flutter run
+```
+
+See [example/whip_recorder/README.md](example/whip_recorder/README.md)
+and
+[example/security_camera_client/README.md](example/security_camera_client/README.md).
+
 
 
 ### DTLS server
@@ -203,7 +250,8 @@ In your browser, click create answer
 - [ ] VP9 SVC layer selector
 - [ ] H264 forwarding
 - [ ] Insertable streams / SFrame (E2EE)
-- [ ] Recording (OPUS / VP8 / VP9)
+- [x] Recording (VP8 → IVF, via `example/whip_recorder/`)
+- [ ] Recording (Opus, VP9 → IVF, MP4 remux)
 - [ ] Published throughput benchmarks + Helm chart
 - [ ] DataChannel (SCTP)
 - [ ] TURN (UDP + TCP)

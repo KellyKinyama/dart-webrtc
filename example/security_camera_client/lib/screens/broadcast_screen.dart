@@ -88,26 +88,28 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
   }
 
   void _openSettings() {
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => SettingsScreen(settings: widget.settings),
-    ));
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => SettingsScreen(settings: widget.settings),
+      ),
+    );
   }
 
   Color get _statusColor => switch (_state) {
-        WhipState.live => Colors.red,
-        WhipState.connecting => Colors.amber,
-        WhipState.error => Colors.deepOrange,
-        WhipState.stopping => Colors.grey,
-        WhipState.idle => Colors.grey,
-      };
+    WhipState.live => Colors.red,
+    WhipState.connecting => Colors.amber,
+    WhipState.error => Colors.deepOrange,
+    WhipState.stopping => Colors.grey,
+    WhipState.idle => Colors.grey,
+  };
 
   String get _statusLabel => switch (_state) {
-        WhipState.live => 'LIVE',
-        WhipState.connecting => 'CONNECTING',
-        WhipState.error => 'ERROR',
-        WhipState.stopping => 'STOPPING',
-        WhipState.idle => 'OFFLINE',
-      };
+    WhipState.live => 'LIVE',
+    WhipState.connecting => 'CONNECTING',
+    WhipState.error => 'ERROR',
+    WhipState.stopping => 'STOPPING',
+    WhipState.idle => 'OFFLINE',
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -135,43 +137,53 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
                     Positioned.fill(
                       child: _renderer.srcObject == null
                           ? const Center(
-                              child: Icon(Icons.videocam_off,
-                                  size: 96, color: Colors.white24),
+                              child: Icon(
+                                Icons.videocam_off,
+                                size: 96,
+                                color: Colors.white24,
+                              ),
                             )
-                          : RTCVideoView(_renderer,
+                          : RTCVideoView(
+                              _renderer,
                               objectFit: RTCVideoViewObjectFit
                                   .RTCVideoViewObjectFitCover,
-                              mirror: false),
+                              mirror: false,
+                            ),
                     ),
                     Positioned(
                       top: 12,
                       left: 12,
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 6),
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
                         decoration: BoxDecoration(
                           color: _statusColor.withValues(alpha: 0.85),
                           borderRadius: BorderRadius.circular(20),
                         ),
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          Container(
-                            width: 10,
-                            height: 10,
-                            decoration: const BoxDecoration(
-                              color: Colors.white,
-                              shape: BoxShape.circle,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 10,
+                              height: 10,
+                              decoration: const BoxDecoration(
+                                color: Colors.white,
+                                shape: BoxShape.circle,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _statusLabel,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 1.2,
+                            const SizedBox(width: 6),
+                            Text(
+                              _statusLabel,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 1.2,
+                              ),
                             ),
-                          ),
-                        ]),
+                          ],
+                        ),
                       ),
                     ),
                   ],
@@ -183,8 +195,10 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
                 width: double.infinity,
                 color: Colors.red.shade900,
                 padding: const EdgeInsets.all(8),
-                child: Text(_error!,
-                    style: const TextStyle(color: Colors.white)),
+                child: Text(
+                  _error!,
+                  style: const TextStyle(color: Colors.white),
+                ),
               ),
             Container(
               padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
@@ -193,17 +207,19 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
                   Expanded(
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor:
-                            live ? Colors.grey.shade700 : Colors.red,
+                        backgroundColor: live
+                            ? Colors.grey.shade700
+                            : Colors.red,
                         padding: const EdgeInsets.symmetric(vertical: 18),
                       ),
-                      onPressed: _state == WhipState.connecting ||
+                      onPressed:
+                          _state == WhipState.connecting ||
                               _state == WhipState.stopping
                           ? null
                           : (live ? _stop : _start),
-                      icon: Icon(live
-                          ? Icons.stop_circle
-                          : Icons.fiber_manual_record),
+                      icon: Icon(
+                        live ? Icons.stop_circle : Icons.fiber_manual_record,
+                      ),
                       label: Text(
                         live ? 'STOP BROADCAST' : 'START BROADCAST',
                         style: const TextStyle(

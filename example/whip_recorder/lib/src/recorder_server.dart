@@ -232,8 +232,8 @@ class WhipRecorderServer {
     req.response.headers.contentType =
         ContentType('application', 'octet-stream');
     req.response.headers.set('Content-Length', f.lengthSync().toString());
-    req.response.headers.set(
-        'Content-Disposition', 'attachment; filename="$name"');
+    req.response.headers
+        .set('Content-Disposition', 'attachment; filename="$name"');
     await f.openRead().pipe(req.response);
   }
 

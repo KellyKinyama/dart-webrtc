@@ -26,9 +26,11 @@ Future<int> main(List<String> args) async {
     ..addOption('ip', defaultsTo: '127.0.0.1')
     ..addOption('http-port', defaultsTo: '8080')
     ..addOption('rtp-port', defaultsTo: '50300')
-    ..addOption('out', defaultsTo: 'recordings',
+    ..addOption('out',
+        defaultsTo: 'recordings',
         help: 'Directory to write IVF recordings into')
-    ..addOption('token', defaultsTo: '',
+    ..addOption('token',
+        defaultsTo: '',
         help: 'Static bearer token. Empty disables auth (dev only).')
     ..addOption('max-publishers', defaultsTo: '16');
 

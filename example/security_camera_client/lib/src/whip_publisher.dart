@@ -95,15 +95,16 @@ class WhipPublisher {
       }
 
       onLog?.call('POST ${whipUri.toString()}');
-      final resp = await _http.post(whipUri,
-          headers: {
-            'Content-Type': 'application/sdp',
-            if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-          },
-          body: local.sdp);
+      final resp = await _http.post(
+        whipUri,
+        headers: {
+          'Content-Type': 'application/sdp',
+          if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+        },
+        body: local.sdp,
+      );
       if (resp.statusCode != 201) {
-        throw StateError(
-            'WHIP POST failed: ${resp.statusCode} ${resp.body}');
+        throw StateError('WHIP POST failed: ${resp.statusCode} ${resp.body}');
       }
       final loc = resp.headers['location'];
       if (loc == null) throw StateError('WHIP answer missing Location');
@@ -130,9 +131,12 @@ class WhipPublisher {
     _setState(WhipState.stopping);
     if (_resourceUri != null) {
       try {
-        await _http.delete(_resourceUri!, headers: {
-          if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-        }).timeout(const Duration(seconds: 3));
+        await _http
+            .delete(
+              _resourceUri!,
+              headers: {if (token.isNotEmpty) 'Authorization': 'Bearer $token'},
+            )
+            .timeout(const Duration(seconds: 3));
       } catch (e) {
         onLog?.call('DELETE failed (ignored): $e');
       }
