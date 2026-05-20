@@ -25,6 +25,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:pure_dart_webrtc_ion_style_sfu/ion_style_sfu.dart';
+import 'auth.dart';
 
 /// Hard cap on a single inbound WebSocket signaling frame. SDPs in
 /// the 8-16 KB range are normal for simulcast offers; ICE trickles
@@ -175,6 +176,9 @@ Future<IonSfuServerHandle> runIonStyleSfuServer({
   // candidates in addition to the host candidate. Empty by default;
   // pass e.g. `['stun:stun.l.google.com:19302']` to enable.
   Iterable<String> iceServerUrls = const [],
+  // Walkie-talkie auth — when non-null, exposes /auth/register,
+  // /auth/login, /channels and requires a valid JWT on /ws/*.
+  AuthService? walkieAuth,
 }) async {
   final log = logger ?? (quiet ? Logger.silent() : Logger());
   final bindAddr = InternetAddress(ip);
@@ -278,11 +282,21 @@ Future<IonSfuServerHandle> runIonStyleSfuServer({
 
   http.listen((req) {
     req.response.headers.set('Access-Control-Allow-Origin', '*');
-    req.response.headers.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
-    req.response.headers.set('Access-Control-Allow-Headers', '*');
+    req.response.headers
+        .set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    req.response.headers
+        .set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method == 'OPTIONS') {
       req.response.statusCode = HttpStatus.noContent;
       req.response.close();
+      return;
+    }
+    if (walkieAuth != null && req.uri.path.startsWith('/auth/')) {
+      _handleWalkieAuth(req, walkieAuth).whenComplete(() {});
+      return;
+    }
+    if (walkieAuth != null && req.uri.path == '/channels') {
+      _handleChannels(req, routers, walkieAuth).whenComplete(() {});
       return;
     }
     if (req.uri.path == '/stats') {
@@ -474,6 +488,27 @@ Future<IonSfuServerHandle> runIonStyleSfuServer({
           return;
         }
       }
+      String? walkieUid;
+      if (walkieAuth != null) {
+        final got = req.uri.queryParameters['token'] ??
+            _bearerHeader(req.headers.value(HttpHeaders.authorizationHeader));
+        if (got == null) {
+          req.response.statusCode = HttpStatus.unauthorized;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'error': 'missingToken'}));
+          req.response.close();
+          return;
+        }
+        try {
+          walkieUid = walkieAuth.jwt.verify(got);
+        } on AuthError catch (e) {
+          req.response.statusCode = HttpStatus.unauthorized;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'error': e.code}));
+          req.response.close();
+          return;
+        }
+      }
       if (maxRooms > 0 &&
           sharded.get(sid) == null &&
           sharded.shardCount >= maxRooms) {
@@ -499,6 +534,7 @@ Future<IonSfuServerHandle> runIonStyleSfuServer({
             sid: sid,
             quiet: quiet,
             maxPeersPerRoom: maxPeersPerRoom,
+            enforcedUid: walkieUid,
           ).run();
         },
         onError: (e) {
@@ -549,6 +585,110 @@ String? _bearerHeader(String? raw) {
   if (raw == null) return null;
   if (!raw.toLowerCase().startsWith('bearer ')) return null;
   return raw.substring(7).trim();
+}
+
+/// Hard cap on inbound auth request bodies. Real payloads are
+/// ~100 bytes; reject anything larger so a client can't stream GBs
+/// into `jsonDecode`.
+const int _maxAuthBodyBytes = 4 * 1024;
+
+void _writeJson(HttpRequest req, int code, Object body) {
+  req.response.statusCode = code;
+  req.response.headers.contentType = ContentType.json;
+  req.response.write(jsonEncode(body));
+  req.response.close();
+}
+
+Future<Map<String, Object?>?> _readJsonBody(HttpRequest req) async {
+  final buf = <int>[];
+  await for (final chunk in req) {
+    buf.addAll(chunk);
+    if (buf.length > _maxAuthBodyBytes) return null;
+  }
+  try {
+    final v = jsonDecode(utf8.decode(buf));
+    if (v is Map<String, Object?>) return v;
+  } catch (_) {}
+  return null;
+}
+
+Future<void> _handleWalkieAuth(HttpRequest req, AuthService auth) async {
+  if (req.method != 'POST') {
+    _writeJson(req, HttpStatus.methodNotAllowed, {'error': 'methodNotAllowed'});
+    return;
+  }
+  final body = await _readJsonBody(req);
+  if (body == null) {
+    _writeJson(req, HttpStatus.badRequest, {'error': 'invalidBody'});
+    return;
+  }
+  final uid = body['uid'] as String?;
+  final password = body['password'] as String?;
+  try {
+    AuthValidators.validateUid(uid);
+    AuthValidators.validatePassword(password);
+  } on AuthError catch (e) {
+    _writeJson(
+        req, HttpStatus.badRequest, {'error': e.code, 'message': e.message});
+    return;
+  }
+  try {
+    switch (req.uri.path) {
+      case '/auth/register':
+        auth.users.register(uid!, password!);
+        final token = auth.jwt.mint(uid);
+        _writeJson(req, HttpStatus.ok, {'uid': uid, 'token': token});
+        return;
+      case '/auth/login':
+        auth.users.login(uid!, password!);
+        final token = auth.jwt.mint(uid);
+        _writeJson(req, HttpStatus.ok, {'uid': uid, 'token': token});
+        return;
+      default:
+        _writeJson(req, HttpStatus.notFound, {'error': 'notFound'});
+        return;
+    }
+  } on AuthError catch (e) {
+    final code =
+        e.code == 'userExists' ? HttpStatus.conflict : HttpStatus.unauthorized;
+    _writeJson(req, code, {'error': e.code, 'message': e.message});
+  }
+}
+
+Future<void> _handleChannels(
+  HttpRequest req,
+  Map<String, _SessionRouter> routers,
+  AuthService auth,
+) async {
+  if (req.method != 'GET') {
+    _writeJson(req, HttpStatus.methodNotAllowed, {'error': 'methodNotAllowed'});
+    return;
+  }
+  // Listing channels requires a valid token so anonymous scanners
+  // can't enumerate active rooms.
+  final got = req.uri.queryParameters['token'] ??
+      _bearerHeader(req.headers.value(HttpHeaders.authorizationHeader));
+  if (got == null) {
+    _writeJson(req, HttpStatus.unauthorized, {'error': 'missingToken'});
+    return;
+  }
+  try {
+    auth.jwt.verify(got);
+  } on AuthError catch (e) {
+    _writeJson(req, HttpStatus.unauthorized, {'error': e.code});
+    return;
+  }
+  final channels = <Map<String, Object?>>[];
+  routers.forEach((sid, r) {
+    if (r.sockets.isEmpty) return;
+    channels.add({
+      'sid': sid,
+      'peerCount': r.sockets.length,
+      'peers': r.sockets.keys.toList(),
+    });
+  });
+  channels.sort((a, b) => (a['sid'] as String).compareTo(b['sid'] as String));
+  _writeJson(req, HttpStatus.ok, {'channels': channels});
 }
 
 /// Phase B14 — Room Service REST handler. Routes:
@@ -807,6 +947,11 @@ class _IonPeerSession {
   final bool quiet;
   final int maxPeersPerRoom;
 
+  /// When non-null (walkie auth enabled), the join uid must equal
+  /// this value. The client may still omit `uid` on join — we fill
+  /// it in from the JWT.
+  final String? enforcedUid;
+
   SessionShard? _shard;
   String? _uid;
 
@@ -823,6 +968,7 @@ class _IonPeerSession {
     required this.sid,
     this.quiet = false,
     this.maxPeersPerRoom = 0,
+    this.enforcedUid,
   });
 
   Future<void> run() async {
@@ -916,9 +1062,16 @@ class _IonPeerSession {
   Future<void> _onJoin(Map<String, Object?> msg) async {
     if (_shard != null) return;
     final rawUid = msg['uid'] as String?;
-    final uid = rawUid ?? 'peer-${DateTime.now().microsecondsSinceEpoch}';
+    final uid = enforcedUid ??
+        rawUid ??
+        'peer-${DateTime.now().microsecondsSinceEpoch}';
     if (rawUid != null && !_isValidId(rawUid)) {
       _send({'type': 'error', 'reason': 'invalidUid'});
+      await ws.close();
+      return;
+    }
+    if (enforcedUid != null && rawUid != null && rawUid != enforcedUid) {
+      _send({'type': 'error', 'reason': 'uidMismatch'});
       await ws.close();
       return;
     }
