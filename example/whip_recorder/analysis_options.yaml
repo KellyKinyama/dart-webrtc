@@ -1,0 +1,8 @@
+include: package:lints/recommended.yaml
+
+analyzer:
+  errors:
+    # Importing from another package's `src/` is intentional here: we
+    # reuse the parent project's IVF writer and VPX codec kind enum
+    # without a public re-export.
+    implementation_imports: ignore

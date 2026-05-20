@@ -1,0 +1,18 @@
+name: pure_dart_webrtc_whip_recorder_example
+description: >
+  Pure-Dart WHIP ingest server that records each incoming VP8 stream to
+  disk as an IVF file. Designed for unattended security-camera capture.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.6.2
+
+dependencies:
+  pure_dart_webrtc:
+    path: ../../
+  args: ^2.7.0
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0
