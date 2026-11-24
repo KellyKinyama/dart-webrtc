@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-import '../../dtls3/extensions.dart';
+import 'extensions/extension.dart';
 import '../crypto/crypto_ccm.dart';
 import '../crypto/crypto_ccm8.dart';
 

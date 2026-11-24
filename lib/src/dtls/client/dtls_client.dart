@@ -16,7 +16,7 @@
 //   <-- ChangeCipherSpec, Finished (encrypted)
 //
 // Run:
-//   dart run lib/src/dtls/examples/client/dtls_client.dart
+//   dart run lib/src/dtls/client/dtls_client.dart
 //
 // (Make sure the server in examples/server is running on 127.0.0.1:4444.)
 
@@ -25,10 +25,10 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import '../../cert_utils.dart' show generateP256Keys;
-import '../../crypto/crypto_gcm5.dart';
-import '../../handshake/handshake.dart' show ContentType, ProtocolVersion;
-import '../../key_exchange_algorithm.dart'
+import '../cert_utils.dart' show generateP256Keys;
+import '../crypto/crypto_gcm5.dart';
+import '../handshake/handshake.dart' show ContentType, ProtocolVersion;
+import '../key_exchange_algorithm.dart'
     show
         createHash,
         generateEncryptionKeys,
@@ -37,7 +37,7 @@ import '../../key_exchange_algorithm.dart'
         generatePreMasterSecret,
         prfVerifyDataClient,
         prfVerifyDataServer;
-import '../../record_layer_header.dart';
+import '../record_layer_header.dart';
 
 // -------- Constants --------
 

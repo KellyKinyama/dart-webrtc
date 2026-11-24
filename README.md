@@ -141,7 +141,7 @@ dart bin/srtp_webrtc.dart
 ### DTLS client
 
 ```bash
-dart lib/src/dtls3/handshaker/client/dtls_client.dart
+dart lib/src/dtls/client/dtls_client.dart
 ```
 
 

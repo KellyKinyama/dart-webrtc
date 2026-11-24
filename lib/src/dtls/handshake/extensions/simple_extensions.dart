@@ -6,7 +6,7 @@
 
 import 'dart:typed_data';
 
-import 'extensions.dart';
+import 'extension.dart';
 
 /// `use_srtp` (RFC 5764). Carries the negotiated SRTP protection profile
 /// list and an MKI value.

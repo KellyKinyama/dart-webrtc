@@ -2,8 +2,8 @@
 
 import 'dart:typed_data';
 
-import '../../dtls3/extensions.dart';
-import '../../dtls3/simple_extensions.dart';
+import '../handshake/extensions/extension.dart';
+import '../handshake/extensions/simple_extensions.dart';
 import '../crypto.dart';
 import '../handshake/certificate.dart';
 import '../handshake/change_cipher_spec.dart';
@@ -14,7 +14,7 @@ import '../handshake/hello_verify_request.dart';
 import '../handshake/server_hello.dart';
 import '../handshake/server_hello_done.dart';
 import '../handshake/server_key_exchange.dart';
-import '../tests/verify_ecdsa_256_cert1.dart';
+import '../cert/ecdsa_cert.dart';
 
 import 'cookie.dart';
 

@@ -13,7 +13,7 @@ import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/src/dtls/dtls_message.dart' as dtls;
 import 'package:pure_dart_webrtc/src/dtls/server/dtls_session.dart';
-import 'package:pure_dart_webrtc/src/dtls/tests/verify_ecdsa_256_cert1.dart'
+import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart'
     show EcdsaCert;
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
 import 'package:pure_dart_webrtc/src/rtp/packet.dart' as rtp;

@@ -42,7 +42,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/signal/sdp_v2.dart';
-import 'package:pure_dart_webrtc/src/dtls/tests/verify_ecdsa_256_cert1.dart'
+import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart'
     show EcdsaCert, generateSelfSignedCertificate;
 import 'package:pure_dart_webrtc/signal/fingerprint.dart' as fp;
 import 'package:uuid/v4.dart';

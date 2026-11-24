@@ -3,7 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import '../handshake/alert.dart';
-import '../tests/verify_ecdsa_256_cert1.dart';
+import '../cert/ecdsa_cert.dart';
 
 import '../examples/server/dtls_server.dart';
 import '../handshake/application.dart';
@@ -31,7 +31,7 @@ import '../handshake/server_hello_done.dart';
 import '../handshake/tls_random.dart';
 import '../key_exchange_algorithm.dart';
 import '../record_layer_header.dart';
-// import '../tests/verify_ecdsa_256_cert1.dart';
+// import '../cert/ecdsa_cert.dart';
 
 HandshakeContext context = HandshakeContext();
 

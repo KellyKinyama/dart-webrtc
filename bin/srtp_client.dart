@@ -28,7 +28,7 @@ import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/src/codecs/vpx/ivf.dart';
 import 'package:pure_dart_webrtc/src/codecs/vpx/vp8_rtp_payloader.dart';
-import 'package:pure_dart_webrtc/src/dtls/examples/client/dtls_client.dart';
+import 'package:pure_dart_webrtc/src/dtls/client/dtls_client.dart';
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_client.dart';
 

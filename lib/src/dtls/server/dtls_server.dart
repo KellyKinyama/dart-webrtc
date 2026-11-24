@@ -20,7 +20,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import '../tests/verify_ecdsa_256_cert1.dart';
+import '../cert/ecdsa_cert.dart';
 
 import 'dtls_session.dart';
 import 'record_io.dart' show defaultMaxHandshakeFragmentLength;

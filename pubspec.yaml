@@ -6,7 +6,7 @@ homepage: https://github.com/KellyKinyama/dart-webrtc
 issue_tracker: https://github.com/KellyKinyama/dart-webrtc/issues
 
 false_secrets:
-  - /lib/src/dtls/tests/verify_ecdsa_256_cert1.dart
+  - /lib/src/dtls/cert/ecdsa_cert.dart
   - /lib/src/dtls/tests/kea_test.dart
 
 environment:

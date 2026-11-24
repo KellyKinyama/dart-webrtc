@@ -18,7 +18,7 @@ import '../handshake/handshake_context.dart';
 import '../handshake/tls_random.dart';
 import '../key_exchange_algorithm.dart';
 import '../record_layer_header.dart';
-import '../tests/verify_ecdsa_256_cert1.dart';
+import '../cert/ecdsa_cert.dart';
 
 import 'cipher_suite_init.dart';
 import 'cookie.dart';

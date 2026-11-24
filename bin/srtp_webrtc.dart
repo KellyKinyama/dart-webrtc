@@ -8,7 +8,7 @@
 
 import 'dart:io';
 
-import 'package:pure_dart_webrtc/src/dtls/tests/verify_ecdsa_256_cert1.dart'
+import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart'
     show generateSelfSignedCertificate;
 import 'package:pure_dart_webrtc/webrtc/webrtc.dart';
 

@@ -7,10 +7,10 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:pure_dart_webrtc/src/dtls/examples/client/dtls_client.dart';
+import 'package:pure_dart_webrtc/src/dtls/client/dtls_client.dart';
 import 'package:pure_dart_webrtc/src/dtls/server/dtls_server.dart';
 import 'package:pure_dart_webrtc/src/dtls/server/dtls_session.dart';
-import 'package:pure_dart_webrtc/src/dtls/tests/verify_ecdsa_256_cert1.dart';
+import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart';
 import 'package:test/test.dart';
 
 void main() {

@@ -1,12 +1,12 @@
 import "dart:typed_data";
 
-import "../../../dtls3/extensions.dart";
-import "../../../dtls3/simple_extensions.dart";
+import 'extension.dart';
+import 'simple_extensions.dart';
 
 // import "package:dart_webrtc/src/dtls/handshake/extensions/simple_extensions.dart";
 
-// import "../../../dtls3/extensions.dart";
-// import "../../../dtls3/simple_extensions.dart";
+// import 'extension.dart';
+// import 'simple_extensions.dart';
 
 // enum ExtensionTypeValue {
 //   ServerName(0),
