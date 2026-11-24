@@ -17,7 +17,7 @@
 
 import 'dart:typed_data';
 
-import '../../srtp/rtp2.dart';
+import '../../rtp/packet.dart';
 
 const int _nalTypeStapA = 24;
 const int _nalTypeFuA = 28;

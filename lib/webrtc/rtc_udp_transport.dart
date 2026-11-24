@@ -16,7 +16,7 @@ import 'package:pure_dart_webrtc/src/dtls/server/dtls_session.dart';
 import 'package:pure_dart_webrtc/src/dtls/tests/verify_ecdsa_256_cert1.dart'
     show EcdsaCert;
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
-import 'package:pure_dart_webrtc/src/srtp/rtp2.dart' as rtp;
+import 'package:pure_dart_webrtc/src/rtp/packet.dart' as rtp;
 import 'package:pure_dart_webrtc/src/srtp/srtp_context.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_manager.dart';
 import 'package:pure_dart_webrtc/src/stun/stun_server.dart' as stun;

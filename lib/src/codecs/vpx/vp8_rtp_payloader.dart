@@ -15,7 +15,7 @@
 
 import 'dart:typed_data';
 
-import '../../srtp/rtp2.dart';
+import '../../rtp/packet.dart';
 
 /// RFC 7741 §4.2 — minimal VP8 payload descriptor (1 byte).
 ///

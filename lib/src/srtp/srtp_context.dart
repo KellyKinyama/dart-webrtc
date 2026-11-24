@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-import 'rtp2.dart'; // Changed import
+import '../rtp/packet.dart'; // Changed import
 import 'constants.dart';
 import 'crypto_gcm.dart';
 import 'protection_profiles.dart';

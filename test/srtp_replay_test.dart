@@ -12,7 +12,7 @@
 import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
-import 'package:pure_dart_webrtc/src/srtp/rtp2.dart';
+import 'package:pure_dart_webrtc/src/rtp/packet.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_context.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_manager.dart';
 import 'package:test/test.dart';

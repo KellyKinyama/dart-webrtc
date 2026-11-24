@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import '../protection_profiles.dart';
-import '../rtp2.dart';
+import '../../rtp/packet.dart';
 import '../srtp_context.dart';
 import '../srtp_manager.dart';
 

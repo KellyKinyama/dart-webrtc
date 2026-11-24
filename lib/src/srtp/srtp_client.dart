@@ -28,7 +28,7 @@ import 'dart:typed_data';
 import '../dtls/dtls_message.dart' as dtls;
 import '../stun/stun_server.dart' as stun;
 import 'protection_profiles.dart';
-import 'rtp2.dart';
+import '../rtp/packet.dart';
 import 'srtp_context.dart';
 import 'srtp_manager.dart';
 

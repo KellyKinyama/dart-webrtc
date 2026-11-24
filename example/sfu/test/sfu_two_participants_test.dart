@@ -11,7 +11,7 @@ import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/src/dtls/examples/client/dtls_client.dart';
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
-import 'package:pure_dart_webrtc/src/srtp/rtp2.dart';
+import 'package:pure_dart_webrtc/src/rtp/packet.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_client.dart';
 import 'package:pure_dart_webrtc/webrtc/webrtc.dart';
 import 'package:pure_dart_webrtc_sfu_example/basic_sfu.dart';

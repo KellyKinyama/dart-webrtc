@@ -4,7 +4,7 @@ import 'package:pointycastle/api.dart';
 import 'package:pointycastle/block/aes.dart';
 import 'package:pointycastle/block/modes/gcm.dart';
 // import 'package:pointycastle/modes/gcm.dart';
-import 'rtp2.dart'; // Changed import
+import '../rtp/packet.dart'; // Changed import
 import 'constants.dart';
 
 class GCM {
