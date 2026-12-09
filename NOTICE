@@ -1,0 +1,8 @@
+Third-party material
+
+The documentation in docs/ and the demo media in
+WebRTC-Simple-SDP-Handshake-Demo/ come from, or closely follow,
+webrtc-nuts-and-bolts (https://github.com/adalkiran/webrtc-nuts-and-bolts).
+That material remains under its original licence and copyright, not the
+MIT licence in LICENSE, which covers the Dart source code written for this
+project. See the upstream repository for its licence terms.
