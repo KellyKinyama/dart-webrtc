@@ -326,6 +326,7 @@ class RTCPeerConnection {
     required Object trackOrKind,
     RTCRtpTransceiverDirection direction = RTCRtpTransceiverDirection.sendrecv,
     List<SdpCodec>? codecs,
+    List<MediaStream> streams = const [],
   }) {
     _checkNotClosed();
     MediaStreamTrack? track;
@@ -352,6 +353,7 @@ class RTCPeerConnection {
       codecs: List.unmodifiable(picked),
       direction: direction,
       sendTrack: track,
+      streamIds: [for (final s in streams) s.id],
     );
     _transceivers.add(t);
     _scheduleNegotiationNeeded();
@@ -360,9 +362,13 @@ class RTCPeerConnection {
 
   /// Convenience that wraps [addTransceiver] in the browser's `addTrack`
   /// shape. Unlike the browser, every call creates a new transceiver — we
-  /// don't try to reuse `recvonly` slots.
+  /// don't try to reuse `recvonly` slots. [stream] sets the `msid` stream
+  /// id.
   RTCRtpSender addTrack(MediaStreamTrack track, [MediaStream? stream]) {
-    return addTransceiver(trackOrKind: track).sender;
+    return addTransceiver(
+      trackOrKind: track,
+      streams: [if (stream != null) stream],
+    ).sender;
   }
 
   void removeTrack(RTCRtpSender sender) {
@@ -405,14 +411,32 @@ class RTCPeerConnection {
       final t = _transceivers[i];
       t.mid ??= '$i';
       final dir = _toSdpDirection(t.direction);
+      final sender =
+          dir == SdpDirection.sendrecv || dir == SdpDirection.sendonly
+              ? _senderInfo(t)
+              : null;
       if (t.kind == MediaKind.video) {
-        builder.addVideo(mid: t.mid!, codecs: t.codecs, direction: dir);
+        builder.addVideo(
+            mid: t.mid!, codecs: t.codecs, direction: dir, sender: sender);
       } else {
-        builder.addAudio(mid: t.mid!, codecs: t.codecs, direction: dir);
+        builder.addAudio(
+            mid: t.mid!, codecs: t.codecs, direction: dir, sender: sender);
       }
     }
     return RTCSessionDescription(RTCSdpType.offer, builder.toSdp());
   }
+
+  /// RTCP CNAME shared by every sender of this connection.
+  String get cname => _cname;
+  final String _cname = UuidV4().generate();
+
+  SdpSenderInfo _senderInfo(RTCRtpTransceiver t) => SdpSenderInfo(
+        ssrc: t.sender.ssrc,
+        cname: _cname,
+        streamId:
+            t.sender.streamIds.isEmpty ? null : t.sender.streamIds.first,
+        trackId: t.sender.track?.id,
+      );
 
   /// Build an answer to the currently-set remote offer.
   Future<RTCSessionDescription> createAnswer() async {
@@ -430,16 +454,23 @@ class RTCPeerConnection {
     // pooled list only covers sections without one.
     final supported = <SdpCodec>[];
     final perMid = <String, List<SdpCodec>>{};
+    final senders = <String, SdpSenderInfo>{};
     for (final t in _transceivers) {
       supported.addAll(t.codecs);
       final mid = t.mid;
-      if (mid != null) perMid[mid] = t.codecs;
+      if (mid == null) continue;
+      perMid[mid] = t.codecs;
+      if (t.direction == RTCRtpTransceiverDirection.sendrecv ||
+          t.direction == RTCRtpTransceiverDirection.sendonly) {
+        senders[mid] = _senderInfo(t);
+      }
     }
     final answer = SdpAnswerBuilder(
       offer: offerMap,
       identity: _identity,
       supportedCodecs: supported,
       codecsForMid: perMid,
+      sendersForMid: senders,
       candidates: _hostCandidates(),
       streamId: _streamId,
     ).toSdp();

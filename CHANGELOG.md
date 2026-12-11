@@ -1,5 +1,16 @@
 ## 1.1.0
 
+- Sender identity (W4): every `RTCRtpSender` has an `ssrc` (random,
+  non-zero) and `streamIds`; `RTCPeerConnection.cname` is shared by all
+  senders. Offers (and answers whose direction includes sending)
+  advertise `a=msid:<stream> <track>` plus `a=ssrc` `cname`/`msid` lines;
+  `addTrack(track, stream)` and the new `addTransceiver(streams:)` set the
+  msid stream id (previously ignored). `send()` stamps the sender SSRC on
+  a copy of the packet, so the wire matches the SDP and a buffer can be
+  fanned out to several senders. RTCP feedback about a sender is routed
+  before it has sent anything. New `SdpSenderInfo`,
+  `SdpOfferBuilder.addVideo/addAudio(sender:)`,
+  `SdpAnswerBuilder.sendersForMid`.
 - `RTCRtpTransceiver.setCodecPreferences` (W9): restricts and orders the
   codecs used by offers and answers from the next negotiation (an empty
   list resets). Answers now pick each section's codec from its own

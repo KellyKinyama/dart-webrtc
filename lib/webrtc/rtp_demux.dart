@@ -64,6 +64,9 @@ class RtpDemuxer {
     final receiving = <RTCRtpTransceiver>[];
 
     for (final t in transceivers) {
+      // Our own SSRCs are known up front (W4); feedback about them can be
+      // routed before the first packet is sent.
+      if (!t.stopped) _localSsrcs[t.sender.ssrc] = t;
       final mid = t.mid;
       if (mid == null || t.stopped) continue;
       if (t.direction != RTCRtpTransceiverDirection.sendrecv &&

@@ -447,9 +447,6 @@ void main() {
     test('feedback reaches the sender (and its receiver) only', () async {
       await negotiate();
       final ts = pc.getTransceivers();
-      // Install send hooks, then send on the video sender to bind its SSRC.
-      transport.onSecure!(peer);
-      await ts[1].sender.send(_rtp(ssrc: 0xD00D, pt: 96));
 
       final senderV = <Uint8List>[];
       final recvV = <Uint8List>[];
@@ -459,7 +456,8 @@ void main() {
         ts[1].receiver.onRtcp.listen(recvV.add),
         ts[0].receiver.onRtcp.listen(recvA.add),
       ];
-      final pli = _pli(1, 0xD00D);
+      // The sender's SSRC is known up front, before anything is sent.
+      final pli = _pli(1, ts[1].sender.ssrc);
       transport.onRtcp!(peer, pli);
       await Future<void>.delayed(Duration.zero);
       for (final s in subs) {

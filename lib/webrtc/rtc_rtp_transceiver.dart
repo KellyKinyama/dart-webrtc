@@ -3,6 +3,7 @@
 // https://www.w3.org/TR/webrtc/#rtcrtptransceiver-interface
 
 import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/signal/sdp_v2.dart' show SdpCodec;
@@ -36,6 +37,14 @@ Future<bool> _sendRtcp(SendRtcpFn? hook, List<RtcpPacket> packets) async {
 class RTCRtpSender {
   MediaStreamTrack? track;
 
+  /// SSRC advertised for this sender (`a=ssrc`) and stamped on every
+  /// packet passed to [send].
+  final int ssrc;
+
+  /// `msid` stream ids (from `addTrack(track, stream)` /
+  /// `addTransceiver(streams:)`). Empty means the connection-wide id.
+  final List<String> streamIds;
+
   /// Hook installed by [RTCPeerConnection.bind]. When null, [send] returns
   /// false (no transport).
   SendRtpFn? sendHook;
@@ -46,7 +55,17 @@ class RTCRtpSender {
   final StreamController<Uint8List> _rtcpController =
       StreamController<Uint8List>.broadcast();
 
-  RTCRtpSender({this.track});
+  RTCRtpSender({this.track, int? ssrc, this.streamIds = const []})
+      : ssrc = ssrc ?? _randomSsrc();
+
+  static final Random _random = Random.secure();
+  static int _randomSsrc() {
+    int v;
+    do {
+      v = _random.nextInt(1 << 32);
+    } while (v == 0);
+    return v;
+  }
 
   /// Send sender-side RTCP (SR, SDES, BYE) as one compound packet.
   /// Returns false if the connection isn't keyed yet or [packets] is empty.
@@ -78,11 +97,22 @@ class RTCRtpSender {
   }
 
   /// Encrypt and send a raw RTP packet through the bound transport.
-  /// Returns false if the connection isn't yet keyed.
+  /// The packet's SSRC is replaced by [ssrc] (on a copy, so a buffer can be
+  /// fanned out to several senders). Returns false if the connection isn't
+  /// yet keyed.
   Future<bool> send(Uint8List rtpBytes) async {
     final fn = sendHook;
     if (fn == null) return false;
-    return fn(rtpBytes);
+    var out = rtpBytes;
+    if (out.length >= 12 &&
+        ((out[8] << 24) | (out[9] << 16) | (out[10] << 8) | out[11]) != ssrc) {
+      out = Uint8List.fromList(out)
+        ..[8] = (ssrc >> 24) & 0xff
+        ..[9] = (ssrc >> 16) & 0xff
+        ..[10] = (ssrc >> 8) & 0xff
+        ..[11] = ssrc & 0xff;
+    }
+    return fn(out);
   }
 }
 
@@ -161,8 +191,9 @@ class RTCRtpTransceiver {
     required List<SdpCodec> codecs,
     this.direction = RTCRtpTransceiverDirection.sendrecv,
     MediaStreamTrack? sendTrack,
+    List<String> streamIds = const [],
   })  : _defaultCodecs = codecs,
-        sender = RTCRtpSender(track: sendTrack),
+        sender = RTCRtpSender(track: sendTrack, streamIds: streamIds),
         receiver = RTCRtpReceiver();
 
   /// Whether [setCodecPreferences] is in effect.

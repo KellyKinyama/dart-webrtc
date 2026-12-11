@@ -59,6 +59,34 @@ class IceDtlsParams {
   });
 }
 
+/// Identity of the local sender in one m-section: emitted as `a=msid` and
+/// `a=ssrc` (`cname`, `msid`) lines.
+class SdpSenderInfo {
+  final int ssrc;
+  final String cname;
+
+  /// `msid` stream id; defaults to the builder's session-wide stream id.
+  final String? streamId;
+
+  /// `msid` track id; a random id is used when null.
+  final String? trackId;
+
+  const SdpSenderInfo({
+    required this.ssrc,
+    required this.cname,
+    this.streamId,
+    this.trackId,
+  });
+}
+
+void _applySender(Map<String, dynamic> m, SdpSenderInfo s, String msid) {
+  m['msid'] = msid;
+  m['ssrcs'] = [
+    {'id': s.ssrc, 'attribute': 'cname', 'value': s.cname},
+    {'id': s.ssrc, 'attribute': 'msid', 'value': msid},
+  ];
+}
+
 /// Builds a complete WebRTC offer.
 class SdpOfferBuilder {
   final IceDtlsParams identity;
@@ -88,36 +116,38 @@ class SdpOfferBuilder {
   })  : streamId = streamId ?? _newId(),
         sessionId = sessionId ?? _newSessionId();
 
-  /// Add a video section.
+  /// Add a video section. [sender] adds the local sender's msid / SSRC.
   void addVideo({
     required String mid,
     required List<SdpCodec> codecs,
     SdpDirection direction = SdpDirection.sendrecv,
     DtlsSetup setup = DtlsSetup.actpass,
     String? trackId,
+    SdpSenderInfo? sender,
   }) {
     if (codecs.isEmpty) {
       throw ArgumentError('addVideo requires at least one codec');
     }
-    final m = _newMedia('video', mid, direction, setup, trackId);
+    final m = _newMedia('video', mid, direction, setup, trackId, sender);
     for (final c in codecs) {
       c.applyTo(m);
     }
     _media.add(m);
   }
 
-  /// Add an audio section.
+  /// Add an audio section. [sender] adds the local sender's msid / SSRC.
   void addAudio({
     required String mid,
     required List<SdpCodec> codecs,
     SdpDirection direction = SdpDirection.sendrecv,
     DtlsSetup setup = DtlsSetup.actpass,
     String? trackId,
+    SdpSenderInfo? sender,
   }) {
     if (codecs.isEmpty) {
       throw ArgumentError('addAudio requires at least one codec');
     }
-    final m = _newMedia('audio', mid, direction, setup, trackId);
+    final m = _newMedia('audio', mid, direction, setup, trackId, sender);
     for (final c in codecs) {
       c.applyTo(m);
     }
@@ -125,8 +155,8 @@ class SdpOfferBuilder {
   }
 
   Map<String, dynamic> _newMedia(String type, String mid, SdpDirection dir,
-      DtlsSetup setup, String? trackId) {
-    final tid = trackId ?? _newId();
+      DtlsSetup setup, String? trackId, SdpSenderInfo? sender) {
+    final tid = sender?.trackId ?? trackId ?? _newId();
     final m = <String, dynamic>{
       'type': type,
       'port': 9,
@@ -151,6 +181,9 @@ class SdpOfferBuilder {
     };
     for (final ext in extensions) {
       ext.applyTo(m);
+    }
+    if (sender != null) {
+      _applySender(m, sender, '${sender.streamId ?? streamId} $tid');
     }
     return m;
   }
@@ -209,6 +242,10 @@ class SdpAnswerBuilder {
   /// `RTCRtpTransceiver.setCodecPreferences`).
   final Map<String, List<SdpCodec>> codecsForMid;
 
+  /// Local senders keyed by `mid`; advertised only in sections whose
+  /// answered direction includes sending.
+  final Map<String, SdpSenderInfo> sendersForMid;
+
   final String streamId;
   final String sessionId;
 
@@ -236,6 +273,7 @@ class SdpAnswerBuilder {
     required this.identity,
     required this.supportedCodecs,
     this.codecsForMid = const {},
+    this.sendersForMid = const {},
     this.candidates = const [],
     String? streamId,
     String? sessionId,
@@ -293,6 +331,14 @@ class SdpAnswerBuilder {
         'candidates': candidates.map((c) => c.toMap()).toList(),
       };
       picked.applyTo(am);
+
+      final dir = _mirrorDirection(om);
+      final sender = sendersForMid[mid];
+      if (sender != null &&
+          (dir == SdpDirection.sendrecv || dir == SdpDirection.sendonly)) {
+        _applySender(am, sender,
+            '${sender.streamId ?? streamId} ${sender.trackId ?? _newId()}');
+      }
 
       // Echo RTX entry for the picked primary, if the offer carried one.
       if (acceptRtx) {
