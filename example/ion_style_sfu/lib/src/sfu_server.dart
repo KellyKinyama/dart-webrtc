@@ -311,16 +311,20 @@ Future<IonSfuServerHandle> runIonStyleSfuServer({
     if (req.uri.path == '/metrics') {
       sharded.aggregateSnapshot().then((snap) async {
         final body = StringBuffer(formatPrometheus(snap));
-        if (cluster != null && hub != null) {
+        // Local copies: captured nullable variables can't stay promoted
+        // across the `await` below.
+        final c = cluster;
+        final h = hub;
+        if (c != null && h != null) {
           try {
-            final bridges = await cluster.detailedSnapshot();
+            final bridges = await c.detailedSnapshot();
             body.write(formatPrometheusCluster(
-              hubStats: hub.stats,
+              hubStats: h.stats,
               bridges: bridges,
               selfId: selfClusterId,
-              upstreamReconnectAttempts: cluster.upstreamReconnectAttempts,
-              upstreamReconnectsSucceeded: cluster.upstreamReconnectsSucceeded,
-              upstreamReconnectsGivenUp: cluster.upstreamReconnectsGivenUp,
+              upstreamReconnectAttempts: c.upstreamReconnectAttempts,
+              upstreamReconnectsSucceeded: c.upstreamReconnectsSucceeded,
+              upstreamReconnectsGivenUp: c.upstreamReconnectsGivenUp,
               sessionsRejectedAtCap: sharded.sessionsRejectedAtCap,
               sessionCap: maxSessions,
               peerCap: maxPeersPerSession,
