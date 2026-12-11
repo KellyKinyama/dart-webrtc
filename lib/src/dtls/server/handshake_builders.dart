@@ -6,6 +6,7 @@ import '../handshake/extensions/extension.dart';
 import '../handshake/extensions/simple_extensions.dart';
 import '../crypto.dart';
 import '../handshake/certificate.dart';
+import '../handshake/certificate_request.dart';
 import '../handshake/change_cipher_spec.dart';
 import '../handshake/finished.dart';
 import '../handshake/handshake.dart';
@@ -19,6 +20,10 @@ import '../cert/ecdsa_cert.dart';
 import 'cookie.dart';
 
 /// Convenience namespace for outgoing handshake message constructors.
+/// `use_srtp` profiles in preference order: SRTP_AEAD_AES_128_GCM
+/// (0x0007), then SRTP_AES128_CM_HMAC_SHA1_80 (0x0001).
+const defaultSrtpProfiles = [0x0007, 0x0001];
+
 class HandshakeBuilders {
   HandshakeBuilders._();
 
@@ -29,7 +34,12 @@ class HandshakeBuilders {
     );
   }
 
-  static ServerHello serverHello(HandshakeContext context) {
+  /// [srtpProfiles] are the `use_srtp` profiles the server accepts, in
+  /// preference order.
+  static ServerHello serverHello(
+    HandshakeContext context, {
+    List<int> srtpProfiles = defaultSrtpProfiles,
+  }) {
     // Build a *server-side* extensions map. We MUST NOT echo back the
     // client's extension map verbatim — many extensions (e.g.
     // supported_groups, signature_algorithms) are illegal in a ServerHello
@@ -54,23 +64,19 @@ class HandshakeBuilders {
     serverExt[ExtensionTypeValue.SupportedPointFormats] =
         ExtSupportedPointFormats([0]);
 
-    // use_srtp (RFC 5764) — pick one profile from the client's list.
-    // WebRTC requires this; without it the browser cannot derive SRTP keys.
+    // use_srtp (RFC 5764) — the first of ours the client offered. WebRTC
+    // requires this; without it the browser cannot derive SRTP keys. With
+    // none in common the extension is left out (no SRTP).
     final clientUseSrtp = clientExt[ExtensionTypeValue.UseSrtp] as ExtUseSRTP?;
-    if (clientUseSrtp != null && clientUseSrtp.protectionProfiles.isNotEmpty) {
-      // Prefer SRTP_AEAD_AES_128_GCM (0x0007), then AES128_CM_HMAC_SHA1_80
-      // (0x0001). Fall back to whatever the client put first.
-      const preferred = [0x0007, 0x0001];
-      int chosen = clientUseSrtp.protectionProfiles.first;
-      for (final p in preferred) {
+    if (clientUseSrtp != null) {
+      for (final p in srtpProfiles) {
         if (clientUseSrtp.protectionProfiles.contains(p)) {
-          chosen = p;
+          context.srtpProtectionProfile = p;
+          serverExt[ExtensionTypeValue.UseSrtp] =
+              ExtUseSRTP([p], Uint8List(0));
           break;
         }
       }
-      context.srtpProtectionProfile = chosen;
-      serverExt[ExtensionTypeValue.UseSrtp] =
-          ExtUseSRTP([chosen], Uint8List(0));
     }
 
     return ServerHello(
@@ -101,6 +107,9 @@ class HandshakeBuilders {
       signature: context.serverKeySignature,
     );
   }
+
+  /// Asks the client for an ECDSA (P-256, SHA-256) certificate.
+  static CertificateRequest certificateRequest() => CertificateRequest();
 
   static ServerHelloDone serverHelloDone() => ServerHelloDone();
 

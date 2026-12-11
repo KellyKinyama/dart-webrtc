@@ -102,7 +102,13 @@ class Certificate {
     return 'HandshakeMessageCertificate(certificates: ${certificate.length} items)';
   }
 
-  static decode(Uint8List buf, int offset, int arrayLen) {}
+  static (Certificate, int, bool?) decode(
+      Uint8List buf, int offset, int arrayLen) {
+    final length = (buf[offset] << 16) | (buf[offset + 1] << 8) | buf[offset + 2];
+    final end = offset + 3 + length;
+    if (end > arrayLen) throw ArgumentError('truncated Certificate');
+    return (unmarshal(Uint8List.sublistView(buf, offset, end)), end, null);
+  }
 }
 
 void main() {

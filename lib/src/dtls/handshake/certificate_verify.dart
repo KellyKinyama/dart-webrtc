@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import '../crypto.dart';
+import 'handshake.dart';
 
 class CertificateVerify {
   final SignatureHashAlgorithm algorithm;
@@ -11,10 +12,9 @@ class CertificateVerify {
     required this.signature,
   });
 
-  // Handshake type
-  // HandshakeType handshakeType() {
-  //   return HandshakeType.CertificateVerify;
-  // }
+  ContentType getContentType() => ContentType.content_handshake;
+
+  HandshakeType getHandshakeType() => HandshakeType.certificate_verify;
 
   // Calculate size
   int size() {
@@ -70,5 +70,11 @@ class CertificateVerify {
     return 'HandshakeMessageCertificateVerify(algorithm: $algorithm, signature: ${signature.length} bytes)';
   }
 
-  static decode(Uint8List buf, int offset, int arrayLen) {}
+  static (CertificateVerify, int, bool?) decode(
+      Uint8List buf, int offset, int arrayLen) {
+    if (offset + 4 > arrayLen) throw ArgumentError('truncated CertificateVerify');
+    final end = offset + 4 + ((buf[offset + 2] << 8) | buf[offset + 3]);
+    if (end > arrayLen) throw ArgumentError('truncated CertificateVerify');
+    return (unmarshal(Uint8List.sublistView(buf, offset, end)), end, null);
+  }
 }

@@ -11,8 +11,10 @@
 //   --> ClientHello (no cookie)
 //   <-- HelloVerifyRequest
 //   --> ClientHello (with cookie)
-//   <-- ServerHello, Certificate, ServerKeyExchange, ServerHelloDone
-//   --> ClientKeyExchange, ChangeCipherSpec, Finished (encrypted)
+//   <-- ServerHello, Certificate, ServerKeyExchange,
+//       [CertificateRequest], ServerHelloDone
+//   --> [Certificate], ClientKeyExchange, [CertificateVerify],
+//       ChangeCipherSpec, Finished (encrypted)
 //   <-- ChangeCipherSpec, Finished (encrypted)
 //
 // Run:
@@ -25,7 +27,11 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
+
+import '../cert/ecdsa_cert.dart' show EcdsaCert, generateSelfSignedCertificate;
 import '../cert_utils.dart' show generateP256Keys;
+import '../ecdsa3.dart' show ecdsaSign;
 import '../crypto/crypto_gcm5.dart';
 import '../handshake/handshake.dart' show ContentType, ProtocolVersion;
 import '../key_exchange_algorithm.dart'
@@ -46,7 +52,9 @@ const int _hsTypeServerHello = 2;
 const int _hsTypeHelloVerifyRequest = 3;
 const int _hsTypeCertificate = 11;
 const int _hsTypeServerKeyExchange = 12;
+const int _hsTypeCertificateRequest = 13;
 const int _hsTypeServerHelloDone = 14;
+const int _hsTypeCertificateVerify = 15;
 const int _hsTypeClientKeyExchange = 16;
 const int _hsTypeFinished = 20;
 
@@ -63,6 +71,7 @@ const int _ellipticCurveTypeNamedCurve = 0x03;
 const int _extSupportedEllipticCurves = 10;
 const int _extSupportedPointFormats = 11;
 const int _extSupportedSignatureAlgorithms = 13;
+const int _extUseSrtp = 14;
 const int _extUseExtendedMasterSecret = 23;
 const int _extRenegotiationInfo = 0xFF01;
 
@@ -106,15 +115,9 @@ class DtlsClient {
   // `message_seq`. Records sharing the same message_seq carry pieces of
   // the same logical handshake message.
   final Map<int, _Reasm> _reasm = {};
-  // Defines the canonical concatenation order used for verify_data PRF input.
-  static const List<int> _transcriptOrder = [
-    _hsTypeClientHello, // sent
-    _hsTypeServerHello, // recv
-    _hsTypeCertificate, // recv
-    _hsTypeServerKeyExchange, // recv
-    _hsTypeServerHelloDone, // recv
-    _hsTypeClientKeyExchange, // sent
-  ];
+  // Our Certificate, when the server asked for one (`_sent` can't hold it:
+  // the server's is in `_recv` under the same type).
+  Uint8List? _sentCertificate;
 
   GCM? _gcm;
   Uint8List? _masterSecret;
@@ -169,7 +172,26 @@ class DtlsClient {
   /// shared with an [SRTPClient]).
   void Function(Datagram datagram)? onApplicationDatagram;
 
-  DtlsClient(this.serverAddress, this.serverPort);
+  /// [certificate] authenticates the client when the server asks (a
+  /// self-signed one is made otherwise); [srtpProfiles] go in `use_srtp`.
+  DtlsClient(
+    this.serverAddress,
+    this.serverPort, {
+    EcdsaCert? certificate,
+    this.srtpProfiles = const [0x0007, 0x0001],
+  }) : certificate = certificate ?? generateSelfSignedCertificate();
+
+  final EcdsaCert certificate;
+  final List<int> srtpProfiles;
+
+  /// The `use_srtp` profile the server chose, `null` when it chose none.
+  int? srtpProfile;
+
+  /// `sha-256 AB:CD:...` of [certificate], as in `a=fingerprint`.
+  String get fingerprint => 'sha-256 ${[
+        for (final b in crypto.sha256.convert(certificate.cert).bytes)
+          b.toRadixString(16).padLeft(2, '0').toUpperCase(),
+      ].join(':')}';
 
   Future<void> connect() async {
     if (_connectCalled) {
@@ -243,8 +265,13 @@ class DtlsClient {
 
     await _expectHandshake(_hsTypeServerHelloDone);
     print('[client] got ServerHelloDone');
+    final certificateRequested = _recv.containsKey(_hsTypeCertificateRequest);
 
-    // Flight 5: ClientKeyExchange (+ ChangeCipherSpec, Finished).
+    // Flight 5: [Certificate], ClientKeyExchange, [CertificateVerify],
+    // ChangeCipherSpec, Finished. Subsequent _emit calls append to the
+    // same _currentFlight so a single retransmit resends the whole flight.
+    _beginFlight();
+    if (certificateRequested) _sendClientCertificate();
     _sendClientKeyExchange();
 
     // Derive keys (extended master secret).
@@ -260,6 +287,7 @@ class DtlsClient {
         _masterSecret!, _clientRandom, _serverRandom, 16, 4);
     _gcm = await GCM.create(encKeys.clientWriteKey, encKeys.clientWriteIV,
         encKeys.serverWriteKey, encKeys.serverWriteIV);
+    if (certificateRequested) _sendCertificateVerify(transcript);
     print('[client] keys derived; sending ChangeCipherSpec + Finished');
 
     // ChangeCipherSpec (epoch 0, then bump to 1).
@@ -269,7 +297,8 @@ class DtlsClient {
     _clientRecordSeq = 0;
 
     // Compute client Finished verify_data over current transcript.
-    final clientVerifyData = prfVerifyDataClient(_masterSecret!, transcript);
+    final clientVerifyData = prfVerifyDataClient(
+        _masterSecret!, _concatTranscript(includeFinished: false, verify: true));
     final finishedBody = clientVerifyData;
     final finishedHandshake = _wrapHandshake(_hsTypeFinished, finishedBody);
     _sent[_hsTypeFinished] = finishedHandshake;
@@ -308,6 +337,7 @@ class DtlsClient {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _unsentTimer?.cancel();
     try {
       await _sub.cancel();
     } catch (_) {/* sub may not have been set if connect() failed early */}
@@ -392,6 +422,16 @@ class DtlsClient {
     exts.add(_be16(pfData.length));
     exts.add(pfData);
 
+    // use_srtp (14): our profiles, no MKI.
+    exts.add(_be16(_extUseSrtp));
+    final srtpData = <int>[
+      ..._be16(srtpProfiles.length * 2),
+      for (final p in srtpProfiles) ..._be16(p),
+      0,
+    ];
+    exts.add(_be16(srtpData.length));
+    exts.add(srtpData);
+
     // signature_algorithms (13): ecdsa_secp256r1_sha256 (0x0403).
     exts.add(_be16(_extSupportedSignatureAlgorithms));
     final sigData = <int>[..._be16(2), 0x04, 0x03];
@@ -415,11 +455,33 @@ class DtlsClient {
     return out.toBytes();
   }
 
+  /// Our certificate, answering a CertificateRequest.
+  void _sendClientCertificate() {
+    final der = certificate.cert;
+    final body = BytesBuilder()
+      ..add(_uint24(3 + der.length))
+      ..add(_uint24(der.length))
+      ..add(der);
+    final hs = _wrapHandshake(_hsTypeCertificate, body.toBytes());
+    _sentCertificate = hs;
+    _sendRecord(_ctHandshake, hs, encrypt: false);
+  }
+
+  /// Signs the transcript so far (through ClientKeyExchange) with our
+  /// certificate's key: ecdsa_secp256r1_sha256.
+  void _sendCertificateVerify(Uint8List transcript) {
+    final signature = ecdsaSign(
+        certificate.privateKey, crypto.sha256.convert(transcript).bytes);
+    final body = BytesBuilder()
+      ..add([0x04, 0x03])
+      ..add(_be16(signature.length))
+      ..add(signature);
+    final hs = _wrapHandshake(_hsTypeCertificateVerify, body.toBytes());
+    _sent[_hsTypeCertificateVerify] = hs;
+    _sendRecord(_ctHandshake, hs, encrypt: false);
+  }
+
   void _sendClientKeyExchange() {
-    // Start of flight 5 (CKE + CCS + Finished). Subsequent _emit calls
-    // append to the same _currentFlight so a single retransmit resends
-    // the whole flight.
-    _beginFlight();
     // Body: opaque ECPoint, 1 byte length prefix.
     final body = BytesBuilder();
     body.addByte(_clientPublicKey.length);
@@ -469,6 +531,19 @@ class DtlsClient {
     }
     // compression_method
     o += 1;
+    // extensions: the use_srtp profile chosen.
+    if (o + 2 <= body.length) {
+      final end = o + 2 + ((body[o] << 8) | body[o + 1]);
+      o += 2;
+      while (o + 4 <= end) {
+        final type = (body[o] << 8) | body[o + 1];
+        final len = (body[o + 2] << 8) | body[o + 3];
+        if (type == _extUseSrtp && len >= 4) {
+          srtpProfile = (body[o + 6] << 8) | body[o + 7];
+        }
+        o += 4 + len;
+      }
+    }
     print('[client] got ServerHello (suite=0x${suite.toRadixString(16)})');
   }
 
@@ -517,7 +592,7 @@ class DtlsClient {
   /// retransmit (see [_nextFrame]).
   void _emit(Uint8List record) {
     _currentFlight.add(record);
-    _socket.send(record, serverAddress, serverPort);
+    _send(record);
   }
 
   void _sendRecord(int contentType, Uint8List body,
@@ -565,6 +640,28 @@ class DtlsClient {
       sequenceNumber: _clientRecordSeq,
       contentLen: contentLen,
     );
+  }
+
+  // Records the socket didn't take yet. Windows refuses most back-to-back
+  // sends (send returns 0, nothing is sent), which would lose all but the
+  // first record of a flight every time.
+  final List<Uint8List> _unsent = [];
+  Timer? _unsentTimer;
+
+  void _send(Uint8List record) {
+    _unsent.add(record);
+    if (_unsent.length == 1) _flushUnsent();
+  }
+
+  void _flushUnsent() {
+    _unsentTimer = null;
+    while (_unsent.isNotEmpty && !_closed) {
+      if (_socket.send(_unsent.first, serverAddress, serverPort) == 0) {
+        _unsentTimer = Timer(const Duration(milliseconds: 2), _flushUnsent);
+        return;
+      }
+      _unsent.removeAt(0);
+    }
   }
 
   void _onEvent(RawSocketEvent e) {
@@ -637,7 +734,7 @@ class DtlsClient {
           print('[client] flight retransmit #$_flightRetries '
               '(${_currentFlight.length} record(s), waited ${waitMs}ms)');
           for (final r in _currentFlight) {
-            _socket.send(r, serverAddress, serverPort);
+            _send(r);
           }
         }
       }
@@ -825,17 +922,27 @@ class DtlsClient {
 
   // -------- Helpers --------
 
-  Uint8List _concatTranscript({required bool includeFinished}) {
+  /// The handshake so far, through ClientKeyExchange; with [verify] or
+  /// [includeFinished] also our CertificateVerify, with [includeFinished]
+  /// also our Finished.
+  Uint8List _concatTranscript({
+    required bool includeFinished,
+    bool verify = false,
+  }) {
     final bb = BytesBuilder();
-    for (final t in _transcriptOrder) {
-      // sent vs received is determined by which map it lives in.
-      final s = _sent[t];
-      final r = _recv[t];
-      final msg = s ?? r;
-      if (msg == null) {
-        throw StateError('transcript missing handshake type $t');
-      }
-      bb.add(msg);
+    Uint8List need(Uint8List? m, int t) =>
+        m ?? (throw StateError('transcript missing handshake type $t'));
+    bb
+      ..add(need(_sent[_hsTypeClientHello], _hsTypeClientHello))
+      ..add(need(_recv[_hsTypeServerHello], _hsTypeServerHello))
+      ..add(need(_recv[_hsTypeCertificate], _hsTypeCertificate))
+      ..add(need(_recv[_hsTypeServerKeyExchange], _hsTypeServerKeyExchange));
+    if (_recv[_hsTypeCertificateRequest] case final cr?) bb.add(cr);
+    bb.add(need(_recv[_hsTypeServerHelloDone], _hsTypeServerHelloDone));
+    if (_sentCertificate case final c?) bb.add(c);
+    bb.add(need(_sent[_hsTypeClientKeyExchange], _hsTypeClientKeyExchange));
+    if (verify || includeFinished) {
+      if (_sent[_hsTypeCertificateVerify] case final cv?) bb.add(cv);
     }
     if (includeFinished) {
       final fin = _sent[_hsTypeFinished];

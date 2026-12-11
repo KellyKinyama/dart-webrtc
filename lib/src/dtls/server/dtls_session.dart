@@ -9,16 +9,20 @@ import '../dtls_message.dart';
 import '../dtls_state.dart';
 import '../enums.dart';
 import '../handshake/alert.dart';
+import '../handshake/certificate.dart';
+import '../handshake/certificate_verify.dart';
 import '../handshake/application.dart';
 import '../handshake/change_cipher_spec.dart';
 import '../handshake/client_hello.dart';
 import '../handshake/client_key_exchange.dart';
 import '../handshake/finished.dart';
+import '../handshake/handshake.dart' show ContentType;
 import '../handshake/handshake_context.dart';
 import '../handshake/tls_random.dart';
 import '../key_exchange_algorithm.dart';
 import '../record_layer_header.dart';
 import '../cert/ecdsa_cert.dart';
+import '../ecdsa3.dart';
 
 import 'cipher_suite_init.dart';
 import 'cookie.dart';
@@ -58,10 +62,18 @@ class DtlsSession {
   /// Fired if the handshake aborts due to an error.
   void Function(Object error, StackTrace stackTrace)? onError;
 
+  /// With [requestClientCertificate] the client must authenticate with an
+  /// ECDSA P-256 certificate and a CertificateVerify signed with its key;
+  /// the certificate is then [clientCertificate], for the caller to match
+  /// against the fingerprint the peer announced (RFC 5763 §5). Without a
+  /// valid one the handshake fails. [srtpProfiles] are the `use_srtp`
+  /// profiles accepted, in preference order.
   DtlsSession({
     required EcdsaCert serverCert,
     required void Function(List<int> bytes) sendRaw,
     int maxHandshakeFragmentLength = defaultMaxHandshakeFragmentLength,
+    this.requestClientCertificate = false,
+    this.srtpProfiles = defaultSrtpProfiles,
   }) : _serverCert = serverCert {
     _writer = RecordWriter(
       context: _ctx,
@@ -69,6 +81,22 @@ class DtlsSession {
       maxHandshakeFragmentLength: maxHandshakeFragmentLength,
     );
   }
+
+  final bool requestClientCertificate;
+  final List<int> srtpProfiles;
+
+  /// The client's certificate (DER), once its CertificateVerify checked.
+  Uint8List? get clientCertificate => _clientVerified ? _clientCert : null;
+  Uint8List? _clientCert;
+  bool _clientVerified = false;
+
+  /// The `use_srtp` profile chosen, `null` when none was.
+  int? get srtpProfile => _ctx.srtpProtectionProfile;
+
+  /// Our flights 4 and 6, kept so a client that retransmits its own
+  /// flight (ours was lost) gets them again.
+  List<(ContentType, Uint8List, int)> _flight4 = const [];
+  List<(ContentType, Uint8List, int)> _flight6 = const [];
 
   HandshakeContext get context => _ctx;
 
@@ -104,6 +132,7 @@ class DtlsSession {
     try {
       var offset = 0;
       var recordIdx = 0;
+      var resentFlight6 = false;
       while (offset < datagram.length) {
         final (rh, _, _) = RecordLayerHeader.unmarshal(
           datagram,
@@ -114,6 +143,20 @@ class DtlsSession {
             offset + RecordLayerHeader.RECORD_LAYER_HEADER_SIZE + rh.contentLen;
         final recordBytes = datagram.sublist(offset, end);
         offset = end;
+
+        // A handshake record of the old epoch after our flight 6: the
+        // client is retransmitting its flight 5, so ours was lost (RFC
+        // 6347 §4.2.4). Send it again, once per datagram.
+        if (_flight6Sent &&
+            rh.contentType == ContentType.content_handshake &&
+            rh.epoch == 0) {
+          if (!resentFlight6) {
+            resentFlight6 = true;
+            await _writer.resend(_flight6);
+          }
+          recordIdx++;
+          continue;
+        }
 
         if (_verbose) {
           // ignore: avoid_print
@@ -183,8 +226,12 @@ class DtlsSession {
 
     if (message is ClientHello) {
       await _onClientHello(message);
+    } else if (message is Certificate) {
+      _onClientCertificate(message);
     } else if (message is ClientKeyExchange) {
       await _onClientKeyExchange(message);
+    } else if (message is CertificateVerify) {
+      _onCertificateVerify(message);
     } else if (message is Finished) {
       await _onClientFinished(message);
     } else if (message is ChangeCipherSpec) {
@@ -234,8 +281,46 @@ class DtlsSession {
         print('[dtls] <- (encrypted/invalid Alert suppressed)');
       }
     }
-    // Other types (Certificate, CertificateVerify) are ignored in this
-    // server profile — we don't request client auth.
+  }
+
+  void _fail(String why) {
+    // ignore: avoid_print
+    if (_verbose) print('[dtls] handshake failed: $why');
+    _ctx.dTLSState = DTLSState.DTLSStateFailed;
+    onError?.call(StateError(why), StackTrace.current);
+  }
+
+  void _onClientCertificate(Certificate message) {
+    if (_ctx.flight != Flight.Flight4 || !requestClientCertificate) return;
+    _clientCert = message.certificate.isEmpty
+        ? null
+        : Uint8List.fromList(message.certificate.first);
+  }
+
+  /// Checks the client's signature over the transcript up to its
+  /// ClientKeyExchange with the key in its certificate.
+  void _onCertificateVerify(CertificateVerify message) {
+    if (_ctx.flight != Flight.Flight4 || !requestClientCertificate) return;
+    if (_clientVerified) return; // a retransmission
+    // Its ClientKeyExchange was lost: the client's retransmission brings
+    // both again.
+    if (!_ctx.isCipherSuiteInitialized) return;
+    final cert = _clientCert;
+    final key = cert == null ? null : p256PublicKeyFromCertificate(cert);
+    if (key == null) return _fail('client certificate is not ECDSA P-256');
+    if (message.algorithm.hash != HashAlgorithm.Sha256 ||
+        message.algorithm.signatureAgorithm != SignatureAlgorithm.Ecdsa) {
+      return _fail('CertificateVerify is not ecdsa_secp256r1_sha256');
+    }
+    final hash = createHash(buildHandshakeTranscript(_ctx));
+    bool ok;
+    try {
+      ok = ecdsaVerify(key, hash, message.signature);
+    } on Object {
+      ok = false;
+    }
+    if (!ok) return _fail('CertificateVerify signature does not verify');
+    _clientVerified = true;
   }
 
   Future<void> _onClientHello(ClientHello message) async {
@@ -278,8 +363,9 @@ class DtlsSession {
     if (_ctx.flight == Flight.Flight4) {
       if (_verbose) {
         // ignore: avoid_print
-        print('[dtls] duplicate ClientHello in Flight4; dropping');
+        print('[dtls] duplicate ClientHello in Flight4; resending flight 4');
       }
+      await _writer.resend(_flight4);
       return;
     }
 
@@ -302,10 +388,17 @@ class DtlsSession {
 
     _ctx.flight = Flight.Flight4;
 
-    await _writer.send(HandshakeBuilders.serverHello(_ctx));
+    _writer.recording = [];
+    await _writer.send(
+        HandshakeBuilders.serverHello(_ctx, srtpProfiles: srtpProfiles));
     await _writer.send(HandshakeBuilders.certificate(_serverCert));
     await _writer.send(HandshakeBuilders.serverKeyExchange(_ctx));
+    if (requestClientCertificate) {
+      await _writer.send(HandshakeBuilders.certificateRequest());
+    }
     await _writer.send(HandshakeBuilders.serverHelloDone());
+    _flight4 = _writer.recording!;
+    _writer.recording = null;
   }
 
   Future<void> _onClientKeyExchange(ClientKeyExchange message) async {
@@ -319,13 +412,16 @@ class DtlsSession {
       }
       return;
     }
+    // Its Certificate was lost: keys derived now would leave it out of the
+    // transcript for good, so wait for the client's retransmission.
+    if (requestClientCertificate && _clientCert == null) return;
     _ctx.clientKeyExchangePublic = message.publicKey;
     if (!_ctx.isCipherSuiteInitialized) {
       await initEcdheEcdsaAes128GcmSha256(_ctx);
     }
   }
 
-  Future<void> _onClientFinished(Finished _) async {
+  Future<void> _onClientFinished(Finished message) async {
     // Without keys we can't have decrypted a real Finished — it must be
     // junk getting past the parser. Drop without changing state.
     if (!_ctx.isCipherSuiteInitialized) {
@@ -342,10 +438,22 @@ class DtlsSession {
     if (_flight6Sent) {
       if (_verbose) {
         // ignore: avoid_print
-        print('[dtls] retransmitted client Finished; ignoring '
-            '(flight 6 already sent)');
+        print('[dtls] retransmitted client Finished; resending flight 6');
       }
+      await _writer.resend(_flight6);
       return;
+    }
+
+    if (requestClientCertificate && !_clientVerified) {
+      return _fail('Finished without a verified client certificate');
+    }
+    // The client's verify_data covers the whole handshake.
+    final expected = prfVerifyDataClient(
+      _ctx.serverMasterSecret,
+      buildHandshakeTranscript(_ctx, includeCertificateVerify: true),
+    );
+    if (!_sameBytes(message.verifyData, expected)) {
+      return _fail('client Finished verify_data mismatch');
     }
 
     final transcript = buildHandshakeTranscript(
@@ -354,10 +462,13 @@ class DtlsSession {
     );
     final verifyData = prfVerifyDataServer(_ctx.serverMasterSecret, transcript);
 
+    _writer.recording = [];
     await _writer.send(HandshakeBuilders.changeCipherSpec());
     _ctx.increaseServerEpoch();
 
     await _writer.send(HandshakeBuilders.finished(verifyData));
+    _flight6 = _writer.recording!;
+    _writer.recording = null;
     _flight6Sent = true;
 
     _ctx.dTLSState = DTLSState.DTLSStateConnected;
@@ -367,6 +478,15 @@ class DtlsSession {
 
   void _onApplicationData(ApplicationData message) {
     onApplicationData?.call(message.applicationData);
+  }
+
+  static bool _sameBytes(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var d = 0;
+    for (var i = 0; i < a.length; i++) {
+      d |= a[i] ^ b[i];
+    }
+    return d == 0;
   }
 
   CipherSuiteId _negotiateCipherSuite(List<CipherSuiteId> offered) {

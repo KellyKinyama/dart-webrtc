@@ -45,6 +45,23 @@ class RecordWriter {
     this.maxHandshakeFragmentLength = defaultMaxHandshakeFragmentLength,
   }) : _sendRaw = sendRaw;
 
+  /// While non-null, every record sent is added here (content type,
+  /// plaintext payload, epoch), so a flight can be [resend]: a client
+  /// that retransmits its flight lost ours.
+  List<(ContentType, Uint8List, int)>? recording;
+
+  /// The next record sequence number of each epoch already used.
+  final Map<int, int> _nextSeq = {};
+
+  /// Sends [flight] again with fresh record sequence numbers (RFC 6347
+  /// §4.1.2.6: a peer with replay detection drops repeated ones); the
+  /// handshake messages, and so their `message_seq`, stay the same.
+  Future<void> resend(List<(ContentType, Uint8List, int)> flight) async {
+    for (final (contentType, payload, epoch) in flight) {
+      await _sendRecord(contentType, payload, epoch: epoch);
+    }
+  }
+
   /// Marshals [message] (any DTLS message that exposes
   /// `marshal()`, `getContentType()` and — for handshake messages —
   /// `getHandshakeType()`), wraps it in the DTLS record layer, encrypts if
@@ -125,22 +142,31 @@ class RecordWriter {
     }
   }
 
-  Future<void> _sendRecord(ContentType contentType, Uint8List payload) async {
+  Future<void> _sendRecord(
+    ContentType contentType,
+    Uint8List payload, {
+    int? epoch,
+  }) async {
+    final e = epoch ?? context.serverEpoch;
+    final current = e == context.serverEpoch;
+    final seq = current ? context.serverSequenceNumber : (_nextSeq[e] ?? 0);
+    recording?.add((contentType, payload, e));
     final header = RecordLayerHeader(
       contentType: contentType,
       protocolVersion: ProtocolVersion(254, 253),
-      epoch: context.serverEpoch,
-      sequenceNumber: context.serverSequenceNumber,
+      epoch: e,
+      sequenceNumber: seq,
       contentLen: payload.length,
     );
 
     var record = Uint8List.fromList(header.marshal() + payload);
-    if (context.serverEpoch > 0 && context.isCipherSuiteInitialized) {
+    if (e > 0 && context.isCipherSuiteInitialized) {
       record = await context.gcm.encrypt(header, record);
     }
 
     _sendRaw(record);
-    context.increaseServerSequence();
+    _nextSeq[e] = seq + 1;
+    if (current) context.increaseServerSequence();
   }
 }
 

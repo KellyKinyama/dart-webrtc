@@ -152,7 +152,84 @@ Uint8List _encodeECPublicKeyToRaw(ECPublicKey publicKey) {
   // print("Padded Y length: ${paddedY.length}");
   // Ensure x and y are 32 bytes long, padded with leading zeros if necessary
 
-  return Uint8List.fromList([0x04, ...paddedX, ...paddedY]);
+  return Uint8List.fromList([0x04, ..._pad32(paddedX), ..._pad32(paddedY)]);
+}
+
+/// A P-256 coordinate as exactly 32 bytes (a leading zero byte is lost
+/// by the BigInt conversion one time in 256).
+Uint8List _pad32(Uint8List b) =>
+    b.length == 32 ? b : (Uint8List(32)..setRange(32 - b.length, 32, b));
+
+/// The uncompressed P-256 public key (`04 || X || Y`) of an X.509
+/// certificate [der], or `null` when its key isn't ECDSA on P-256.
+Uint8List? p256PublicKeyFromCertificate(Uint8List der) {
+  try {
+    final cert = _derChildren(der, 0);
+    final tbs = _derChildren(der, cert[0].$1);
+    for (final (start, _) in tbs) {
+      if (der[start] != 0x30) continue;
+      final spki = _derChildren(der, start);
+      if (spki.length != 2 || der[spki[0].$1] != 0x30) continue;
+      final alg = _derChildren(der, spki[0].$1);
+      if (alg.length != 2) continue;
+      final (oid, oidEnd) = alg[0];
+      final (curve, curveEnd) = alg[1];
+      if (!_equals(der.sublist(oid, oidEnd), _ecPublicKeyOid) ||
+          !_equals(der.sublist(curve, curveEnd), _p256Oid)) {
+        continue;
+      }
+      final (bits, bitsEnd) = spki[1];
+      final content = _derContent(der, bits);
+      if (der[bits] != 0x03 || bitsEnd - content != 66) return null;
+      if (der[content] != 0 || der[content + 1] != 0x04) return null;
+      return Uint8List.fromList(der.sublist(content + 1, bitsEnd));
+    }
+  } on RangeError {
+    return null;
+  }
+  return null;
+}
+
+const _ecPublicKeyOid = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const _p256Oid = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+bool _equals(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+/// Where the content of the DER element at [at] starts.
+int _derContent(Uint8List der, int at) {
+  final first = der[at + 1];
+  return first < 0x80 ? at + 2 : at + 2 + (first & 0x7f);
+}
+
+/// The end of the DER element at [at].
+int _derEnd(Uint8List der, int at) {
+  final first = der[at + 1];
+  if (first < 0x80) return at + 2 + first;
+  final n = first & 0x7f;
+  var len = 0;
+  for (var i = 0; i < n; i++) {
+    len = (len << 8) | der[at + 2 + i];
+  }
+  return at + 2 + n + len;
+}
+
+/// The (start, end) of each element inside the constructed element at [at].
+List<(int, int)> _derChildren(Uint8List der, int at) {
+  final end = _derEnd(der, at);
+  final out = <(int, int)>[];
+  var i = _derContent(der, at);
+  while (i < end) {
+    final e = _derEnd(der, i);
+    out.add((i, e));
+    i = e;
+  }
+  return out;
 }
 
 // New helper to extract raw private key bytes (scalar)

@@ -74,7 +74,9 @@ class HandshakeContext {
 
   bool UseExtendedMasterSecret = false;
 
-  late int srtpProtectionProfile;
+  /// The `use_srtp` profile chosen (RFC 5764), `null` when the client
+  /// offered none the server supports.
+  int? srtpProtectionProfile;
 
   int clientEpoch = 0;
 
