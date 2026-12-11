@@ -3,12 +3,11 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:media_termination/media_termination.dart';
+
 import 'events.dart';
 import 'pcap.dart';
-import 'dtls_srtp.dart';
-import 'sdes_srtp.dart';
 import 'sdp.dart';
-import 'stun.dart';
 import 'udp_send_queue.dart';
 
 /// A request the engine refuses: [status] is the HTTP status the control
@@ -484,6 +483,16 @@ final class MediaProxy {
         _ => null,
       };
 
+  /// The `a=fingerprint` of media [i] of [sdp] (or its session's).
+  static String? _fingerprintOf(Sdp sdp, int i) =>
+      (i < sdp.media.length
+          ? sdp.media[i].attributes('fingerprint').firstOrNull
+          : null) ??
+      sdp.session
+          .where((l) => l.startsWith('a=fingerprint:'))
+          .map((l) => l.substring(14))
+          .firstOrNull;
+
   /// Refuses, before anything changes, what [sdp] can't be converted to
   /// [targets] for. [answering] is the leg an answer comes from.
   void _checkConversion(Sdp sdp, List<String> targets, _Leg? answering) {
@@ -599,6 +608,8 @@ final class MediaProxy {
       };
     for (var i = 0; i < n; i++) {
       await _target(sender.sides[i], sdp, sdp.media[i]);
+      // A re-INVITE may bring a new DTLS certificate: checked again.
+      sender.sides[i].dtls?.expectFingerprint(_fingerprintOf(sdp, i));
     }
 
     final out = Sdp.parse(raw);
@@ -882,6 +893,7 @@ final class MediaProxy {
     if (leg.dtls && data.isNotEmpty && data[0] >= 20 && data[0] <= 63) {
       // A DTLS record (RFC 7983): the anchor's handshake, never relayed.
       if (rtcp) return _drop(leg);
+      // The peer must hold the certificate its SDP announced.
       final dtls = side.dtls ??= DtlsSrtpEndpoint(
         dtlsIdentity,
         (bytes) {
@@ -889,7 +901,8 @@ final class MediaProxy {
           final p = side.rtpPort;
           if (h != null && p != null) side.rtpOut.send(bytes, h, p);
         },
-      );
+      )..expectFingerprint(
+          leg.sdp == null ? null : _fingerprintOf(leg.sdp!, index));
       unawaited(dtls.handleDtls(data));
       return;
     }
@@ -1227,6 +1240,7 @@ final class _Leg {
       'dtls': dtls,
       'sdes': terminated == _Kind.sdes,
       if (dtls) 'dtlsConnected': s?.dtls?.connected ?? false,
+      if (s?.dtls?.failure case final f?) 'dtlsFailure': f,
       if (s?.dtls?.handshakeTime case final t?)
         'dtlsHandshakeMs': t.inMilliseconds,
       if (terminated == _Kind.sdes) 'sdesKeyed': s?.sdes != null,

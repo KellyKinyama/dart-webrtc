@@ -35,9 +35,12 @@ Uint8List rtp(int seq, {int ssrc = 0x1234, int fill = 0x55}) {
   return b;
 }
 
+/// The browser's DTLS certificate.
+final _browser = DtlsIdentity();
+
 /// A WebRTC browser's offer: DTLS-SRTP, rtcp-mux, no ICE (so the anchor
 /// latches on the ClientHello's source).
-const _browserSdp = 'v=0\r\n'
+final _browserSdp = 'v=0\r\n'
     'o=- 7 2 IN IP4 127.0.0.1\r\n'
     's=-\r\n'
     't=0 0\r\n'
@@ -46,8 +49,7 @@ const _browserSdp = 'v=0\r\n'
     'm=audio 9 UDP/TLS/RTP/SAVPF 0\r\n'
     'c=IN IP4 0.0.0.0\r\n'
     'a=mid:0\r\n'
-    'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:'
-    '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n'
+    'a=fingerprint:${_browser.fingerprint}\r\n'
     'a=setup:actpass\r\n'
     'a=rtcp-mux\r\n'
     'a=rtcp-fb:0 nack\r\n'
@@ -160,7 +162,8 @@ void main() {
     final anchorForBrowser = portOf(toBrowser);
     final anchorForPhone = portOf(toPhone);
 
-    final dtls = DtlsClient(_lo, anchorForBrowser);
+    final dtls =
+        DtlsClient(_lo, anchorForBrowser, certificate: _browser.certificate);
     await dtls.connect().timeout(const Duration(seconds: 20));
     final srtp = SRTPClient.wrap(
       socket: dtls.socket,
@@ -210,10 +213,30 @@ void main() {
     expect((legs['phone'] as Map)['dtls'], isFalse);
   });
 
+  test('a browser without the certificate its SDP announced gets nothing',
+      () async {
+    final (toPhone, toBrowser) = await browserCallsPhone();
+    final port = portOf(toBrowser);
+    // Someone on the path, with a certificate of its own.
+    final dtls = DtlsClient(_lo, port);
+    unawaited(dtls.connect().then((_) {}, onError: (_) {}));
+    unawaited(dtls.done.then((_) {}, onError: (_) {}));
+    addTearDown(dtls.close);
+    await settle(1500);
+    final legs = proxy.describe('c')!['legStats']! as Map;
+    final browserLeg = legs['browser'] as Map;
+    expect(browserLeg['dtlsConnected'], isFalse);
+    expect(browserLeg['dtlsFailure'], contains('a=fingerprint'));
+    phone.send(rtp(1), _lo, portOf(toPhone));
+    await settle();
+    expect((legs['phone'] as Map)['packetsOut'], 0,
+        reason: 'nothing encrypted for an unverified peer');
+  });
+
   test('garbage SRTP is counted and dropped', () async {
     final (toPhone, toBrowser) = await browserCallsPhone();
     final port = portOf(toBrowser);
-    final dtls = DtlsClient(_lo, port);
+    final dtls = DtlsClient(_lo, port, certificate: _browser.certificate);
     await dtls.connect().timeout(const Duration(seconds: 20));
     addTearDown(dtls.close);
     dtls.socket.send(rtp(1), _lo, port); // plain RTP: fails authentication

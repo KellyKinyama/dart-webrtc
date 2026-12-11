@@ -85,12 +85,19 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
   `SRTPClient` as the browser (handshake about 35 ms on loopback),
   media both ways, the SDP both ways, `actpass` in offers, a refused
   `passive` peer and undecryptable packets counted and dropped.
-- **Gaps:** the client's certificate is not checked against its
-  `a=fingerprint` (the DTLS server doesn't request one), so a
-  man-in-the-middle on the media path isn't detected yet; no
-  `--dtls-cert` to persist the identity; server-flight retransmission
-  is whatever `DtlsSession` does (not tested under loss); the
+- **Gaps:** no `--dtls-cert` to persist the identity; the
   `peer_connection.dart` round trip moves to W4 with the browsers.
+- **Closed since** (dart-webrtc `4d63afd` and the `media_termination`
+  package): the peer's certificate is requested, its CertificateVerify
+  and Finished checked, and it must match the `a=fingerprint` of its
+  SDP (RFC 5763 §5) before there are keys, so someone else on the media
+  path gets nothing (`dtlsFailure` in the stats says why). Lost server
+  flights are sent again when the client retransmits. `use_srtp`
+  negotiates `SRTP_AEAD_AES_128_GCM` or `SRTP_AES128_CM_HMAC_SHA1_80`.
+  `stun.dart`, `sdes_srtp.dart` and `dtls_srtp.dart` moved to
+  `../media_termination`, shared with dart_pabx's media engine.
+  Handshake cost on the 1-vCPU droplet (`tool/dtls_bench.dart`): about
+  12 ms of server CPU each; 50 at once done in 1.1 s.
 
 ## W3. Protocol conversion (L) ✅
 
@@ -109,7 +116,7 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
   plain RTP phone on the other, audio both ways.
 
 - **Done:** SDES termination with the SRTP of dart_pabx's `pabx_rtp`
-  (`sdes_srtp.dart`, a third copy after flutter_sip_ua's, kept in step;
+  (`sdes_srtp.dart`, now in `media_termination`; a third copy after flutter_sip_ua's, kept in step;
   AES-CM and HMAC-SHA1, replay window, ROC), `pointycastle` now a direct
   dependency. Conversions between any two of plain RTP, SDES-SRTP and
   DTLS-SRTP; SRTP is terminated on each side whose kind differs from
@@ -152,12 +159,9 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
 
 ## Open decisions
 
-- dart_pabx has its own media engine for its calls; whether its WSS
-  softphones go through rtpengine_dart for WebRTC browsers, or the
-  engine gets the same termination code, was to be decided at W3 and
-  is still open. Both now have the same pieces: the engine already
-  terminates SDES (Teams); `dtls_srtp.dart` is self-contained and
-  could be shared the way `sdes_srtp.dart` is. Decide with W4, when a
-  real browser is on the line.
+- Decided: dart_pabx's media engine terminates browsers itself (one
+  hop, its features on browser calls, one process on a small server),
+  with the same code from `media_termination`; rtpengine_dart stays the
+  relay for proxies without a media engine.
 - The DTLS client role (`a=setup:active`) only if a browser or gateway
   needs it.

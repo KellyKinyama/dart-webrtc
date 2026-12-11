@@ -10,7 +10,7 @@ import 'dart:typed_data';
 import 'package:pure_dart_webrtc/src/dtls/client/dtls_client.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_client.dart';
 import 'package:rtpengine_dart/rtpengine_dart.dart';
-import 'package:rtpengine_dart/src/sdes_srtp.dart';
+import 'package:media_termination/media_termination.dart';
 import 'package:test/test.dart';
 
 final _lo = InternetAddress.loopbackIPv4;
@@ -290,6 +290,7 @@ void main() {
   });
 
   test('an SRTP phone and a WebRTC browser', () async {
+    final browser = DtlsIdentity();
     final toBrowser = await proxy.offer(
       callId: 'c',
       fromTag: 'a',
@@ -306,7 +307,7 @@ void main() {
       sdp: 'v=0\r\no=- 7 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'
           'm=audio 9 UDP/TLS/RTP/SAVPF 0 101\r\nc=IN IP4 0.0.0.0\r\n'
           'a=mid:0\r\na=setup:active\r\na=rtcp-mux\r\n'
-          'a=fingerprint:sha-256 ${List.filled(32, 'AB').join(':')}\r\n'
+          'a=fingerprint:${browser.fingerprint}\r\n'
           'a=rtpmap:0 PCMU/8000\r\n',
     );
     expect(toA, contains(' RTP/SAVP 0 101\r\n'));
@@ -317,7 +318,7 @@ void main() {
     final aSrtp = SrtpSession(suite: suite, local: a.key, remote: anchorKey);
 
     final port = portOf(toBrowser);
-    final dtls = DtlsClient(_lo, port);
+    final dtls = DtlsClient(_lo, port, certificate: browser.certificate);
     await dtls.connect().timeout(const Duration(seconds: 20));
     final srtp = SRTPClient.wrap(
         socket: dtls.socket,

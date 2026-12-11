@@ -3,11 +3,11 @@
 library;
 
 export 'src/cli.dart' show runMediaProxy;
-export 'src/dtls_srtp.dart' show DtlsIdentity;
+export 'package:media_termination/media_termination.dart'
+    show DtlsIdentity, Stun, StunMessage;
 export 'src/events.dart';
 export 'src/media_proxy.dart';
 export 'src/pcap.dart';
 export 'src/sdp.dart';
 export 'src/server.dart';
-export 'src/stun.dart';
 export 'src/udp_send_queue.dart';

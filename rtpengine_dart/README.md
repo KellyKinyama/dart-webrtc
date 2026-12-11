@@ -24,7 +24,9 @@ from its RTP flow as the other side needs.
 SDES-SRTP (`RTP/SAVP`) and WebRTC's DTLS-SRTP (`UDP/TLS/RTP/SAVPF`); the
 answer goes back in the protocol the offer came in. Toward a DTLS side
 the anchor is the DTLS server (its own certificate's `a=fingerprint`,
-`a=setup:actpass` or `passive`, rtcp-mux, ICE-lite); toward an SDES side
+`a=setup:actpass` or `passive`, rtcp-mux, ICE-lite) and only keys the
+media once the peer has proven it holds the certificate its SDP's
+`a=fingerprint` names; toward an SDES side
 it sends its own `a=crypto` key (`AES_CM_128_HMAC_SHA1_80` or `_32`).
 It decrypts what a terminated side sends and encrypts what it gets, and
 a plain side sees an ordinary RTP SDP. Stats show `dtls`, `sdes`,
@@ -99,5 +101,4 @@ relayed byte for byte, keys and fingerprints passing through. Refused
 with 501: protocols other than those three, SDES with only suites the
 anchor lacks (AES-256, GCM, MKI), and a DTLS side that wants the anchor
 to be the DTLS client (`a=setup:passive`). RTCP feedback is passed on
-untranslated. The DTLS
-client's certificate is not yet checked against its `a=fingerprint`.
+untranslated.

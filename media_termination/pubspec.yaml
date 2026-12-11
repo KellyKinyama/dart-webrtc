@@ -1,0 +1,21 @@
+name: media_termination
+description: >-
+  Terminating WebRTC and SIP media in Dart: ICE-lite STUN, DTLS-SRTP with
+  the peer's certificate checked against its SDP fingerprint, and SDES
+  SRTP. Shared by rtpengine_dart and dart_pabx's media engine.
+version: 0.1.0
+publish_to: none
+repository: https://github.com/KellyKinyama/dart-webrtc
+
+environment:
+  sdk: ^3.6.0
+
+dependencies:
+  crypto: ^3.0.8
+  pointycastle: ^3.9.1
+  pure_dart_webrtc:
+    path: ..
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0

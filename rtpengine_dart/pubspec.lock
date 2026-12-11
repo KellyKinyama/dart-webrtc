@@ -353,6 +353,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.12.20"
+  media_termination:
+    dependency: "direct main"
+    description:
+      path: "../media_termination"
+      relative: true
+    source: path
+    version: "0.1.0"
   meta:
     dependency: transitive
     description:
@@ -431,7 +438,7 @@ packages:
       path: ".."
       relative: true
     source: path
-    version: "1.0.3"
+    version: "1.1.0"
   quiver:
     dependency: transitive
     description:
