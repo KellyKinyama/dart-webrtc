@@ -1,5 +1,11 @@
 ## 1.1.0
 
+- Host candidates (W11): `bind` advertises `announceAddresses` (new), else
+  `announceAddress`, else the bound address — and for a wildcard bind
+  (`0.0.0.0` / `::`) every non-loopback interface address of that family,
+  instead of the unroutable wildcard itself. Each gets its own foundation
+  and a descending RFC 8445 priority; the trickled candidates now carry the
+  same priority as the SDP ones (previously a different hardcoded value).
 - Peer migration (W10b): with `RtcUdpTransport.migrateOnNomination` (set
   by `RTCPeerConnection.bind`), an authenticated USE-CANDIDATE check from
   a new address moves the single secured peer — DTLS session and SRTP keys

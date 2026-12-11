@@ -553,28 +553,59 @@ class RTCPeerConnection {
     return RTCSessionDescription(RTCSdpType.answer, answer);
   }
 
-  /// One host candidate per bound interface, or `[]` if [bind] hasn't
-  /// been called yet. Browsers can connect immediately to whatever ships
-  /// in the SDP and don't need trickle to make ICE succeed.
+  /// One host candidate per advertised address (see [bind]), or `[]` if
+  /// [bind] hasn't been called yet. Browsers can connect immediately to
+  /// whatever ships in the SDP and don't need trickle to make ICE succeed.
   List<IceCandidate> _hostCandidates() {
     final t = _transport;
     if (t == null) return const [];
-    final addr = (_announceAddress ?? t.address).address;
-    // RFC 5245 host-candidate priority for a single component.
-    const typePref = 126; // host
-    const localPref = 65535;
     const componentId = 1;
-    final priority = (typePref << 24) | (localPref << 8) | (256 - componentId);
     return [
-      IceCandidate(
-        foundation: '1',
-        component: componentId,
-        transport: 'udp',
-        priority: priority,
-        address: addr,
-        port: t.port,
-        type: 'host',
-      ),
+      for (var i = 0; i < _hostAddresses.length; i++)
+        IceCandidate(
+          // The first keeps foundation 1; srflx candidates use 2, 3, ….
+          foundation: i == 0 ? '1' : 'h$i',
+          component: componentId,
+          transport: 'udp',
+          priority: _hostPriority(i),
+          address: _hostAddresses[i].address,
+          port: t.port,
+          type: 'host',
+        ),
+    ];
+  }
+
+  /// RFC 8445 §5.1.2.1 host priority; earlier addresses are preferred.
+  static int _hostPriority(int index) {
+    const typePref = 126; // host
+    const componentId = 1;
+    final localPref = 65535 - index;
+    return (typePref << 24) | (localPref << 8) | (256 - componentId);
+  }
+
+  /// Addresses advertised as host candidates, fixed by [bind].
+  List<InternetAddress> _hostAddresses = const [];
+
+  static bool _isWildcard(InternetAddress a) =>
+      a.address == '0.0.0.0' || a.address == '::';
+
+  /// Non-loopback interface addresses of [type]; loopback if there are none.
+  static Future<List<InternetAddress>> _interfaceAddresses(
+      InternetAddressType type) async {
+    final out = <InternetAddress>[];
+    try {
+      for (final i in await NetworkInterface.list(
+          type: type, includeLoopback: false, includeLinkLocal: false)) {
+        out.addAll(i.addresses);
+      }
+    } on SocketException {
+      // Interface enumeration unavailable: fall back to loopback below.
+    }
+    if (out.isNotEmpty) return out;
+    return [
+      type == InternetAddressType.IPv6
+          ? InternetAddress.loopbackIPv6
+          : InternetAddress.loopbackIPv4,
     ];
   }
 
@@ -703,9 +734,14 @@ class RTCPeerConnection {
   // ---- Transport binding ---------------------------------------------
 
   /// Bind the local UDP socket on [address]:[port] and start the
-  /// ICE/DTLS/SRTP transport. Emits a real `host` candidate via
+  /// ICE/DTLS/SRTP transport. Emits `host` candidates via
   /// [onIceCandidate] and advances [connectionState] to `connected` when
   /// DTLS completes for the first peer.
+  ///
+  /// Host candidates advertise, in order of preference: [announceAddresses],
+  /// else [announceAddress], else [address] itself — or, when [address] is
+  /// a wildcard (`0.0.0.0` / `::`), every non-loopback interface address of
+  /// that family.
   ///
   /// [stunPassword] is the ICE pwd used by the embedded STUN server to
   /// validate inbound binding requests. Defaults to the local [_pwd].
@@ -714,6 +750,7 @@ class RTCPeerConnection {
     int port, {
     String? stunPassword,
     InternetAddress? announceAddress,
+    List<InternetAddress>? announceAddresses,
   }) async {
     _checkNotClosed();
     if (_transport != null) {
@@ -731,6 +768,14 @@ class RTCPeerConnection {
     transport.migrateOnNomination = true;
     _transport = transport;
     _announceAddress = announceAddress;
+    _hostAddresses = List.unmodifiable(announceAddresses != null &&
+            announceAddresses.isNotEmpty
+        ? announceAddresses
+        : announceAddress != null
+            ? [announceAddress]
+            : _isWildcard(transport.address)
+                ? await _interfaceAddresses(transport.address.type)
+                : [transport.address]);
 
     transport
       ..onPeer = _onTransportPeer
@@ -738,22 +783,24 @@ class RTCPeerConnection {
       ..onRtp = _onTransportRtp
       ..onRtcp = _onTransportRtcp;
 
-    // Emit one host candidate for the bound socket. Real ICE would gather
-    // every interface; here we surface only what we actually bound to.
-    final advertisedAddr = (_announceAddress ?? transport.address).address;
     final hostMid =
         _transceivers.isNotEmpty ? (_transceivers.first.mid ?? '0') : '0';
-    final hostCand = RTCIceCandidate(
-      candidate: 'candidate:1 1 udp 2113937151 $advertisedAddr '
-          '${transport.port} typ host',
-      sdpMid: hostMid,
-      sdpMLineIndex: 0,
-      usernameFragment: _ufrag,
-    );
+    final hostCands = [
+      for (final c in _hostCandidates())
+        RTCIceCandidate(
+          candidate: 'candidate:${c.foundation} 1 udp ${c.priority} '
+              '${c.address} ${transport.port} typ host',
+          sdpMid: hostMid,
+          sdpMLineIndex: 0,
+          usernameFragment: _ufrag,
+        ),
+    ];
     _setIceGatheringState(RTCIceGatheringState.gathering);
     scheduleMicrotask(() {
       if (_closed) return;
-      onIceCandidate?.call(hostCand);
+      for (final c in hostCands) {
+        onIceCandidate?.call(c);
+      }
       // Continue gathering server-reflexive candidates from the configured
       // STUN servers; emit end-of-candidates once they all settle.
       unawaited(_gatherStunReflexive(transport, hostMid));
@@ -795,7 +842,9 @@ class RTCPeerConnection {
           final mapped =
               await transport.queryStunBinding(addresses.first, ep.port);
           if (_closed) return;
-          final relAddr = (_announceAddress ?? transport.address).address;
+          final relAddr = _hostAddresses.isEmpty
+              ? (_announceAddress ?? transport.address).address
+              : _hostAddresses.first.address;
           final cand = RTCIceCandidate(
             candidate: 'candidate:${foundation++} $componentId udp $priority '
                 '${mapped.ip.address} ${mapped.port} typ srflx '
