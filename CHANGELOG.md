@@ -1,5 +1,13 @@
 ## 1.1.0
 
+- Pure-Dart RTP payload formats (W13), `package:pure_dart_webrtc/rtp_codecs.dart`
+  (no FFI): VP8 `Vp8Descriptor` / `vp8IsKeyframe` / `Vp8Depacketizer` and
+  `packetizeVp8Frame(pictureId:)`; VP9 `Vp9Descriptor` (flexible and
+  non-flexible, scalability structure) / `vp9IsKeyframe` /
+  `packetizeVp9Frame` / `Vp9Depacketizer`; AV1 `Av1AggregationHeader`,
+  LEB128 helpers, `packetizeAv1TemporalUnit` / `Av1Depacketizer` /
+  `av1IsKeyframe`; Opus `packetizeOpusFrame`; H.264 re-exported.
+  Depacketizers drop a frame on any sequence gap.
 - Host candidates (W11): `bind` advertises `announceAddresses` (new), else
   `announceAddress`, else the bound address — and for a wildcard bind
   (`0.0.0.0` / `::`) every non-loopback interface address of that family,

@@ -33,6 +33,8 @@ int _vp8Descriptor({required bool startOfPartition}) =>
 ///                the next free sequence number.
 /// * [maxPayloadSize] maximum bytes (after the VP8 descriptor) to put in
 ///                each packet; default 1200 leaves headroom for IP/UDP/SRTP.
+/// * [pictureId]  when set, every packet carries the extended descriptor
+///                with this 15-bit picture ID.
 List<Packet> packetizeVp8Frame({
   required Uint8List frame,
   required int ssrc,
@@ -40,6 +42,7 @@ List<Packet> packetizeVp8Frame({
   required int startSeq,
   int payloadType = 96,
   int maxPayloadSize = 1200,
+  int? pictureId,
 }) {
   if (frame.isEmpty) return const [];
   final out = <Packet>[];
@@ -51,9 +54,17 @@ List<Packet> packetizeVp8Frame({
     final isFirst = offset == 0;
     final isLast = offset + chunk >= frame.length;
 
-    final payload = Uint8List(1 + chunk)
-      ..[0] = _vp8Descriptor(startOfPartition: isFirst)
-      ..setRange(1, 1 + chunk, frame, offset);
+    final descriptor = pictureId == null
+        ? [_vp8Descriptor(startOfPartition: isFirst)]
+        : [
+            0x80 | _vp8Descriptor(startOfPartition: isFirst),
+            0x80, // I: picture ID present
+            0x80 | ((pictureId >> 8) & 0x7f),
+            pictureId & 0xff,
+          ];
+    final payload = Uint8List(descriptor.length + chunk)
+      ..setRange(0, descriptor.length, descriptor)
+      ..setRange(descriptor.length, descriptor.length + chunk, frame, offset);
 
     out.add(_makePacket(
       payloadType: payloadType,
