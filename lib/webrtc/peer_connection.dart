@@ -390,13 +390,18 @@ class RTCPeerConnection {
 
   // ---- Offer / answer --------------------------------------------------
 
-  /// Build a local offer. Does **not** mutate any state — call
-  /// [setLocalDescription] to apply it.
-  Future<RTCSessionDescription> createOffer() async {
+  /// Build a local offer. Does **not** mutate signaling state — call
+  /// [setLocalDescription] to apply it. With [iceRestart] (or after
+  /// [restartIce]) the offer carries fresh ICE credentials.
+  Future<RTCSessionDescription> createOffer({bool iceRestart = false}) async {
     _checkNotClosed();
     if (_transceivers.isEmpty) {
       throw StateError(
           'createOffer needs at least one transceiver — call addTransceiver() first.');
+    }
+    if (iceRestart || _restartIcePending) {
+      _regenerateIceCredentials();
+      _restartIcePending = false;
     }
     final builder = SdpOfferBuilder(
       identity: _identity,
@@ -447,6 +452,11 @@ class RTCPeerConnection {
       throw StateError('createAnswer requires a remote offer to be set first.');
     }
     final offerMap = parseSdp(remote.sdp);
+    if (_remoteIceRestart) {
+      // RFC 8445 §9: answer a remote ICE restart with new credentials too.
+      _regenerateIceCredentials();
+      _remoteIceRestart = false;
+    }
     // Transceivers were already aligned in setRemoteDescription, but call
     // it again here to be safe in case the caller mutated state.
     _alignTransceiversWithOffer(offerMap);
@@ -545,6 +555,7 @@ class RTCPeerConnection {
         return;
     }
     _localDescription = description;
+    _syncStunPassword();
     _reconfigureDemux();
     _bumpIceGatheringStarted();
   }
@@ -564,9 +575,11 @@ class RTCPeerConnection {
           RTCSignalingState.haveRemoteOffer,
         });
         _pendingRemoteDescription = description;
+        final parsed = parseSdp(description.sdp);
+        _noteRemoteIceUfrag(parsed);
         // Synthesize matching transceivers for unknown remote sections so
         // ontrack fires correctly below.
-        _alignTransceiversWithOffer(parseSdp(description.sdp));
+        _alignTransceiversWithOffer(parsed);
         _setSignalingState(RTCSignalingState.haveRemoteOffer);
         break;
       case RTCSdpType.answer:
@@ -645,6 +658,7 @@ class RTCPeerConnection {
       certificate: certificate,
       stunPassword: stunPassword ?? _pwd,
     );
+    _customStunPassword = stunPassword != null;
     _transport = transport;
     _announceAddress = announceAddress;
 
@@ -1070,6 +1084,45 @@ class RTCPeerConnection {
         t.receiver.deliverRtcp(rest);
       }
     }
+  }
+
+  bool _restartIcePending = false;
+  bool _remoteIceRestart = false;
+  String? _lastRemoteUfrag;
+  bool _customStunPassword = false;
+
+  /// Request an ICE restart: fires negotiation-needed, and the next
+  /// [createOffer] carries fresh ICE credentials.
+  void restartIce() {
+    _checkNotClosed();
+    _restartIcePending = true;
+    _scheduleNegotiationNeeded();
+  }
+
+  void _regenerateIceCredentials() {
+    _iceUfrag = _randomToken(4);
+    _icePwd = _randomToken(22);
+  }
+
+  /// A remote offer whose ice-ufrag differs from the previous one is an
+  /// ICE restart.
+  void _noteRemoteIceUfrag(Map<String, dynamic> sdp) {
+    final media = sdp.mediaList;
+    final ufrag =
+        sdp['iceUfrag'] ?? (media.isEmpty ? null : media.first['iceUfrag']);
+    if (ufrag == null) return;
+    final u = '$ufrag';
+    if (_lastRemoteUfrag != null && _lastRemoteUfrag != u) {
+      _remoteIceRestart = true;
+    }
+    _lastRemoteUfrag = u;
+  }
+
+  /// Keep the transport's STUN password equal to the applied local ICE
+  /// password (unless the caller pinned one in [bind]).
+  void _syncStunPassword() {
+    final t = _transport;
+    if (t != null && !_customStunPassword) t.stunPassword = _pwd;
   }
 
   /// Wire [t]'s RTP/RTCP hooks to the secured peer. Called when DTLS

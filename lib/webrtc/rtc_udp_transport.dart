@@ -133,7 +133,10 @@ class RtcPeerTransport {
 class RtcUdpTransport {
   final RawDatagramSocket _socket;
   final EcdsaCert _certificate;
-  final String _stunPassword;
+  /// ICE password used to validate inbound STUN binding requests. Changed
+  /// by `RTCPeerConnection` on ICE restart.
+  String stunPassword;
+
   final ProtectionProfile _protectionProfile;
   final Map<_PeerKey, RtcPeerTransport> _peers = {};
   StreamSubscription<RawSocketEvent>? _sub;
@@ -207,7 +210,7 @@ class RtcUdpTransport {
   RtcUdpTransport._(
     this._socket,
     this._certificate,
-    this._stunPassword,
+    this.stunPassword,
     this._protectionProfile,
   );
 
@@ -436,7 +439,7 @@ class RtcUdpTransport {
       }
       if (parsed.messageType.method == stun.StunMessageMethod.binding &&
           parsed.messageType.messageClass == stun.StunMessageClass.request) {
-        if (!parsed.validateAsResponse(passwordForIntegrity: _stunPassword)) {
+        if (!parsed.validateAsResponse(passwordForIntegrity: stunPassword)) {
           if (_verbose) {
             // ignore: avoid_print
             print('[udp ${_socket.address.address}:${_socket.port}] '
@@ -470,7 +473,7 @@ class RtcUdpTransport {
       stun.StunServer.handleDatagram(
         Datagram(data, dg.address, dg.port),
         socket: _socket,
-        serverPassword: _stunPassword,
+        serverPassword: stunPassword,
         // ICE mode — a real WebRTC peer always signs binding requests
         // with the short-term password from the SDP. Drop anything
         // without a valid MESSAGE-INTEGRITY.

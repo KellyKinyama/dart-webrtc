@@ -1,5 +1,18 @@
 ## 1.1.0
 
+- ICE restart (W10): `RTCPeerConnection.restartIce()` and
+  `createOffer(iceRestart: true)` generate fresh ICE credentials; a remote
+  offer with a new `ice-ufrag` is answered with fresh credentials too
+  (RFC 8445 §9). Applying the local description updates the transport's
+  STUN password (`RtcUdpTransport.stunPassword` is now settable), unless
+  `bind(stunPassword:)` pinned one. Known limit: a restart that moves the
+  browser to a new address needs DTLS state to follow the peer, which the
+  transport doesn't do yet.
+- Renegotiation on a live connection (W5): transceivers added after DTLS
+  (locally or by a remote re-offer) can send RTP/RTCP; `onTrack` fires once
+  when the remote starts sending a section (and again only after it
+  stopped), with `streams` / track id from the remote `a=msid`; a remote
+  answer no longer drops a connected PC back to checking/connecting.
 - Sender identity (W4): every `RTCRtpSender` has an `ssrc` (random,
   non-zero) and `streamIds`; `RTCPeerConnection.cname` is shared by all
   senders. Offers (and answers whose direction includes sending)
