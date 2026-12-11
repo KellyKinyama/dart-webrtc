@@ -1,5 +1,14 @@
 ## 1.1.0
 
+- Public RTCP library `package:pure_dart_webrtc/rtcp.dart` (W1): `parseRtcp`
+  / `marshalRtcp` for compound packets and typed `SenderReport`,
+  `ReceiverReport`, `SourceDescription`, `Goodbye`, `TransportLayerNack`
+  (+ `NackPair.fromSequenceNumbers`), `PictureLossIndication`,
+  `FullIntraRequest`, `ReceiverEstimatedMaximumBitrate` and
+  `TransportLayerCC` (TWCC). Other packets round-trip as `RawRtcpPacket`.
+  Malformed input only raises `RtcpFormatException`. Tested against pion's
+  byte vectors and fuzzed. The older `lib/src/rtcp/rtcp_*.dart` classes are
+  untouched; they are unused and fail on valid input (double byte swap).
 - Inbound RTP/RTCP routing per transceiver (W2):
   - New `RtpDemuxer` (`lib/webrtc/rtp_demux.dart`): RTP is routed by the
     `sdes:mid` header extension (one- and two-byte forms), learnt SSRC,
