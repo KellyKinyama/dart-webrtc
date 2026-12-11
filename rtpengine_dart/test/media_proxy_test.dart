@@ -274,15 +274,6 @@ void main() {
         callId: 'x',
         fromTag: 'a',
         sdp: alice.sdp(),
-        flags: const OfferAnswerFlags(iceLite: true),
-      )),
-      501,
-    );
-    expect(
-      await status(proxy.offer(
-        callId: 'x',
-        fromTag: 'a',
-        sdp: alice.sdp(),
         flags: const OfferAnswerFlags(transportProtocol: 'UDP/TLS/RTP/SAVPF'),
       )),
       501,

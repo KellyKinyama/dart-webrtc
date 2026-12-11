@@ -16,7 +16,7 @@ session (ECDHE-ECDSA, AES-128-GCM) and the SRTP context.
 Each stage keeps the R0 tests green and adds its own; the `sip_media`
 real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
 
-## W1. Termination plumbing and ICE-lite (M)
+## W1. Termination plumbing and ICE-lite (M) ✅
 
 - A leg gets a **transport profile** from its SDP and the flags:
   `relay` (bytes as they come, R0), `rtp`, `sdes` (RTP/SAVP with
@@ -36,6 +36,19 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
 - `iceLite: true` stops being a 501.
 - **Exit:** a STUN client test (correct and wrong passwords, role
   conflict ignored as lite) and an R0 call with one ICE leg.
+- **Done:** ICE-lite as planned, with a small STUN codec of its own
+  (`stun.dart`: HMAC-SHA1 from `package:crypto`, CRC-32 FINGERPRINT;
+  no prints, strict parsing) rather than the repository's STUN server,
+  which logs every check. A leg is treated as an ICE agent only when
+  its own SDP has ICE, so a SIP phone sent ICE-lite attributes it
+  ignores keeps plain symmetric RTP. Brought forward from W3:
+  accepting `rtcp-mux` toward a side that offered it, joining and
+  splitting RTCP. Transport profiles beyond that wait for W2, where
+  the first terminated leg needs them. Tests: candidates and
+  credentials in the SDP, 401 for a wrong password, a signed success
+  with XOR-MAPPED-ADDRESS, no media before a check, media both ways
+  after, checks never relayed, RTCP mux translation, consent expiry,
+  and a phone offered ICE-lite that doesn't do it.
 
 ## W2. DTLS-SRTP termination (L)
 

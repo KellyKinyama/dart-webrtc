@@ -8,4 +8,5 @@ export 'src/media_proxy.dart';
 export 'src/pcap.dart';
 export 'src/sdp.dart';
 export 'src/server.dart';
+export 'src/stun.dart';
 export 'src/udp_send_queue.dart';

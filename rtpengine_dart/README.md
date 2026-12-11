@@ -10,6 +10,16 @@ the anchor; the anchor relays each leg's packets to the other leg. Neither
 side learns the other's address, and phones behind NAT are reached where
 their packets come from (symmetric RTP, RFC 4961).
 
+Toward a side that does ICE (its SDP has `a=ice-ufrag`), or when the
+`iceLite` flag asks, the anchor is an ICE-lite agent (RFC 8445 §2.5): the
+SDP that side gets carries `a=ice-lite`, credentials and host candidates
+for its anchor ports; its Binding requests are checked (USERNAME,
+MESSAGE-INTEGRITY, FINGERPRINT) and answered, never relayed; a valid
+check (and each nomination) decides where its media goes, and media to
+it stops 30 s after its last check (consent, RFC 7675). A side that
+offered `rtcp-mux` gets it accepted, and RTCP is joined onto or split
+from its RTP flow as the other side needs.
+
 ## Run it
 
 ```bash
@@ -76,8 +86,7 @@ See [ROADMAP.md](ROADMAP.md) for the WebRTC stages (W1–W4).
 
 The anchor relays bytes: RTP, SDES-SRTP and DTLS-SRTP between two peers
 that speak the same thing work, since keys and fingerprints pass through.
-What needs the engine to terminate media is refused with 501: ICE-lite
-(`iceLite`), protocol conversion (`transportProtocol` other than the
-SDP's, e.g. RTP/AVP to UDP/TLS/RTP/SAVPF for WebRTC browsers), and adding
-`rtcp-mux`. Those will build on this repository's DTLS, SRTP and STUN
-code.
+What needs the engine to terminate media is refused with 501: protocol
+conversion (`transportProtocol` other than the SDP's, e.g. RTP/AVP to
+UDP/TLS/RTP/SAVPF for WebRTC browsers) and `rtcpMux: true` toward a side
+that didn't offer it. Those come with DTLS-SRTP termination (W2, W3).

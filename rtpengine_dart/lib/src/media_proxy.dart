@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'events.dart';
 import 'pcap.dart';
 import 'sdp.dart';
+import 'stun.dart';
 import 'udp_send_queue.dart';
 
 /// A request the engine refuses: [status] is the HTTP status the control
@@ -58,7 +59,9 @@ final class OfferAnswerFlags {
   /// `c=` lines always name the anchor.
   final bool replaceSessionConnection;
 
-  /// Act as an ICE-lite peer. Not implemented yet: refused with 501.
+  /// Offer ICE-lite (RFC 8445 §2.5) to the side that gets this SDP: the
+  /// anchor's credentials and host candidates, and answers to its
+  /// connectivity checks. Sides whose own SDP has ICE get it anyway.
   final bool iceLite;
 
   /// Require `a=rtcp-mux`. Only accepted when the media already has it.
@@ -429,10 +432,6 @@ final class MediaProxy {
     } on FormatException catch (e) {
       throw MediaProxyException(400, 'bad SDP: ${e.message}');
     }
-    if (flags.iceLite) {
-      throw const MediaProxyException(
-          501, 'iceLite: ICE-lite is not implemented yet');
-    }
     for (final m in sdp.media) {
       if (m.port == 0) continue;
       final want = flags.transportProtocol;
@@ -480,6 +479,8 @@ final class MediaProxy {
     }
     sender
       ..sdp = sdp
+      ..iceAgent = sdp.sessionHas('ice-ufrag') ||
+          sdp.media.any((m) => m.has('ice-ufrag'))
       ..label = flags.label ?? sender.label
       ..srtp = sdp.media.any((m) => m.proto.contains('SAVP'))
       ..dtmfPts = {
@@ -495,6 +496,11 @@ final class MediaProxy {
     for (var i = 0; i < n; i++) {
       final m = out.media[i];
       if (m.port != 0) m.port = other.sides[i].port;
+      // [other] offered rtcp-mux: the anchor accepts it on its side
+      // whatever [sender] does, and splits or joins RTCP between them.
+      if (m.port != 0 && other.muxes(i) && !m.has('rtcp-mux')) {
+        m.lines.add('a=rtcp-mux');
+      }
       m
         ..setConnection(c)
         ..removeAttributes('rtcp');
@@ -506,6 +512,26 @@ final class MediaProxy {
     session.removeWhere(
       (l) => _iceAttributes.any((a) => l == 'a=$a' || l.startsWith('a=$a:')),
     );
+    // ICE-lite toward [other] when asked, or when it is an ICE agent
+    // (its own SDP had ICE); once offered, it stays for re-offers.
+    if (flags.iceLite || other.iceAgent || other.ice != null) {
+      final ice = other.ice ??= Stun.newCredentials();
+      session.add('a=ice-lite');
+      final host = advertiseAddress.address;
+      for (var i = 0; i < n; i++) {
+        final m = out.media[i];
+        if (m.port == 0) continue;
+        final port = other.sides[i].port;
+        m.lines.addAll([
+          'a=ice-ufrag:${ice.ufrag}',
+          'a=ice-pwd:${ice.pwd}',
+          'a=candidate:1 1 UDP 2130706431 $host $port typ host',
+          if (!m.has('rtcp-mux'))
+            'a=candidate:1 2 UDP 2130706430 $host ${port + 1} typ host',
+          'a=end-of-candidates',
+        ]);
+      }
+    }
     for (var i = 0; i < session.length; i++) {
       final l = session[i];
       if (flags.replaceSessionConnection && l.startsWith('c=')) {
@@ -627,6 +653,11 @@ final class MediaProxy {
   }) {
     final now = _clock();
     final data = dg.data;
+    if (Stun.isStun(data)) {
+      // Connectivity checks are the anchor's, never relayed.
+      _onStun(leg, side, dg, now, rtcp: rtcp);
+      return;
+    }
     call.recorder?.record(
       dg.address,
       dg.port,
@@ -635,7 +666,14 @@ final class MediaProxy {
       data,
       now,
     );
-    if (rtcp) {
+    if (leg.iceAgent && leg.ice != null) {
+      // ICE chose where this leg is: media from anywhere else is not
+      // its (and none counts before a check).
+      final selected = rtcp
+          ? side.rtcpHost == dg.address && side.rtcpPort == dg.port
+          : side.rtpHost == dg.address && side.rtpPort == dg.port;
+      if (side.lastCheckAt == null || !selected) return _drop(leg);
+    } else if (rtcp) {
       side
         ..rtcpHost = dg.address
         ..rtcpPort = dg.port
@@ -657,16 +695,105 @@ final class MediaProxy {
     final peer = call.otherThan(leg);
     if (peer == null || index >= peer.sides.length) return _drop(leg);
     final out = peer.sides[index];
-    final host = rtcp ? out.rtcpHost : out.rtpHost;
-    final port = rtcp ? out.rtcpPort : out.rtpPort;
+    // RTCP muxed on the RTP port (RFC 5761) counts as RTCP.
+    final isRtcp = rtcp || (!isRtp && data.length >= 8 && _isRtcp(data));
+    final host = isRtcp ? out.rtcpHost : out.rtpHost;
+    final port = isRtcp ? out.rtcpPort : out.rtpPort;
     if (host == null || port == null || port == 0) return _drop(leg);
+    if (peer.iceAgent && peer.ice != null) {
+      // Consent freshness (RFC 7675): only while its checks keep coming.
+      final check = out.lastCheckAt;
+      if (check == null || now.difference(check) > consentTimeout) {
+        return _drop(leg);
+      }
+    }
     final bytes = isRtp ? out.egress(data) : data;
-    (rtcp ? out.rtcpOut : out.rtpOut).send(bytes, host, port);
+    (isRtcp && !peer.muxes(index) ? out.rtcpOut : out.rtpOut)
+        .send(bytes, host, port);
     peer
       ..packetsOut += 1
       ..bytesOut += bytes.length;
     _relayed++;
     _relayedBytes += bytes.length;
+  }
+
+  /// How long a leg that does ICE keeps getting media without a check.
+  static const consentTimeout = Duration(seconds: 30);
+
+  /// A STUN message on [leg]'s socket: answers a Binding request that
+  /// carries [leg]'s credentials, and takes its source as where the leg
+  /// is (on the first check, then on each nomination).
+  void _onStun(
+    _Leg leg,
+    _Side side,
+    Datagram dg,
+    DateTime now, {
+    required bool rtcp,
+  }) {
+    final ice = leg.ice;
+    final msg = StunMessage.parse(dg.data);
+    if (ice == null || msg == null || msg.type != Stun.bindingRequest) {
+      return _drop(leg);
+    }
+    final out = rtcp ? side.rtcpOut : side.rtpOut;
+    final user = msg.username;
+    if (user == null ||
+        !user.startsWith('${ice.ufrag}:') ||
+        !msg.verify(ice.pwd)) {
+      leg.stunRejected++;
+      final error = Uint8List(4)
+        ..[2] = 4
+        ..[3] = 1;
+      out.send(
+        Stun.build(Stun.bindingError, msg.transactionId, [
+          (
+            Stun.errorCode,
+            Uint8List.fromList([...error, ...'Unauthorized'.codeUnits])
+          ),
+        ]),
+        dg.address,
+        dg.port,
+      );
+      return;
+    }
+    out.send(
+      Stun.build(
+        Stun.bindingSuccess,
+        msg.transactionId,
+        [
+          (
+            Stun.xorMappedAddress,
+            Stun.xorAddress(dg.address, dg.port, msg.transactionId)
+          )
+        ],
+        key: ice.pwd,
+      ),
+      dg.address,
+      dg.port,
+    );
+    leg.stunChecks++;
+    side.lastCheckAt = now;
+    final nominated = msg.has(Stun.useCandidate);
+    if (rtcp) {
+      if (nominated || side.rtcpHost == null || !side.rtcpLatched) {
+        side
+          ..rtcpHost = dg.address
+          ..rtcpPort = dg.port
+          ..rtcpLatched = true;
+      }
+    } else if (nominated || !side.rtpLatched) {
+      side
+        ..rtpHost = dg.address
+        ..rtpPort = dg.port
+        ..rtpLatched = true
+        ..rtpSeenAt = now;
+      // rtcp-mux: RTCP comes and goes on the same flow.
+      if (leg.sdp?.media.any((m) => m.has('rtcp-mux')) ?? false) {
+        side
+          ..rtcpHost = dg.address
+          ..rtcpPort = dg.port;
+      }
+    }
   }
 
   void _drop(_Leg leg) {
@@ -715,6 +842,9 @@ final class MediaProxy {
       ..lastRejected = null;
     return true;
   }
+
+  static bool _isRtcp(Uint8List d) =>
+      d[0] >> 6 == 2 && d[1] >= 192 && d[1] <= 223;
 
   static bool _isRtp(Uint8List d) =>
       d.length >= 12 && d[0] >> 6 == 2 && (d[1] < 192 || d[1] > 223);
@@ -782,6 +912,24 @@ final class _Leg {
   DateTime? lastPacketAt;
   bool timeoutReported = false;
 
+  /// Its own SDP has ICE: it checks connectivity, and gets media only
+  /// while it does (consent).
+  bool iceAgent = false;
+
+  /// Whether its media [index] muxes RTCP on the RTP port (its SDP said
+  /// `a=rtcp-mux`).
+  bool muxes(int index) {
+    final media = sdp?.media;
+    return media != null &&
+        index < media.length &&
+        media[index].has('rtcp-mux');
+  }
+
+  /// The anchor's ICE-lite credentials toward it, once offered.
+  ({String ufrag, String pwd})? ice;
+  int stunChecks = 0;
+  int stunRejected = 0;
+
   Map<String, Object?> toJson() {
     final s = sides.firstOrNull;
     return {
@@ -799,7 +947,9 @@ final class _Leg {
       'peerRelearnRejections': peerRelearnRejections,
       'srtp': srtp,
       'dtls': false,
-      'ice': false,
+      'ice': ice != null,
+      if (ice != null) 'stunChecks': stunChecks,
+      if (ice != null) 'stunRejected': stunRejected,
       'blockedMedia': blockMedia,
       'blockedDtmf': blockDtmf,
       if (label != null) 'label': label,
@@ -829,6 +979,9 @@ final class _Side {
   bool rtpLatched = false;
   bool rtcpLatched = false;
   DateTime? rtpSeenAt;
+
+  /// The last valid ICE connectivity check on this media.
+  DateTime? lastCheckAt;
   String? lastRejected;
 
   // The RTP stream sent to the endpoint, for injected packets.
