@@ -1,0 +1,19 @@
+name: rtpengine_dart
+description: >-
+  A media relay (RTP anchor) for SIP proxies and B2BUAs, controlled over
+  REST with server-sent events: the engine behind dart_sip's sip_media
+  client and the sip_proxy anchoring examples.
+version: 0.1.0
+publish_to: none
+repository: https://github.com/KellyKinyama/dart-webrtc
+
+environment:
+  sdk: ^3.6.0
+
+executables:
+  media_proxy:
+  rtpengine_dart:
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0

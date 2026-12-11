@@ -1,0 +1,862 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'events.dart';
+import 'pcap.dart';
+import 'sdp.dart';
+import 'udp_send_queue.dart';
+
+/// A request the engine refuses: [status] is the HTTP status the control
+/// server answers with, [message] goes in its `{"error": ...}` body.
+final class MediaProxyException implements Exception {
+  const MediaProxyException(this.status, this.message);
+
+  final int status;
+  final String message;
+
+  @override
+  String toString() => 'MediaProxyException($status): $message';
+}
+
+/// Options of an offer or answer (`flags` in the REST body).
+final class OfferAnswerFlags {
+  const OfferAnswerFlags({
+    this.replaceOrigin = true,
+    this.replaceSessionConnection = true,
+    this.iceLite = false,
+    this.rtcpMux,
+    this.transportProtocol,
+    this.addressFamily,
+    this.label,
+  });
+
+  factory OfferAnswerFlags.fromJson(Map<String, Object?>? j) {
+    if (j == null) return const OfferAnswerFlags();
+    T? field<T>(String name) {
+      final v = j[name];
+      if (v == null || v is T) return v as T?;
+      throw FormatException('flags.$name has the wrong type');
+    }
+
+    return OfferAnswerFlags(
+      replaceOrigin: field<bool>('replaceOrigin') ?? true,
+      replaceSessionConnection: field<bool>('replaceSessionConnection') ?? true,
+      iceLite: field<bool>('iceLite') ?? false,
+      rtcpMux: field<bool>('rtcpMux'),
+      transportProtocol: field<String>('transportProtocol'),
+      addressFamily: field<String>('addressFamily'),
+      label: field<String>('label'),
+    );
+  }
+
+  /// Put the anchor's address in `o=` (else the sender's stays there).
+  final bool replaceOrigin;
+
+  /// Put the anchor's address in the session-level `c=`. Media-level
+  /// `c=` lines always name the anchor.
+  final bool replaceSessionConnection;
+
+  /// Act as an ICE-lite peer. Not implemented yet: refused with 501.
+  final bool iceLite;
+
+  /// Require `a=rtcp-mux`. Only accepted when the media already has it.
+  final bool? rtcpMux;
+
+  /// The protocol the other side should see. Converting between
+  /// protocols (e.g. RTP/AVP to UDP/TLS/RTP/SAVPF) is not implemented
+  /// yet: only the protocol already in the SDP is accepted.
+  final String? transportProtocol;
+
+  /// `IP4` or `IP6`: must be the advertised address's family.
+  final String? addressFamily;
+
+  /// Free-form tag, shown in the leg's stats.
+  final String? label;
+}
+
+/// An RTP anchor: every call's media goes through it, so neither side
+/// learns the other's address and NATed phones are reachable.
+///
+/// Each offer and answer is rewritten so its sender's peer sends media
+/// to ports of the anchor ([advertiseAddress], an even RTP port from
+/// [portMin]..[portMax] and the next one for RTCP); the anchor relays
+/// whatever arrives on one leg's ports to the other leg. It is a relay,
+/// not a media endpoint: RTP, SRTP (SDES keys pass through) and DTLS
+/// bytes are forwarded as they came.
+///
+/// Symmetric RTP (RFC 4961): the first packet a leg sends fixes where
+/// the anchor sends that leg's media, whatever its SDP said (NAT). A new
+/// source is accepted once the old one has been quiet for [relearnAfter]
+/// (a phone that moved); before that its packets are dropped
+/// (`leg.peer_relearn` with `rejected: true`).
+///
+/// A leg that sent media and stopped for [idleTimeout] is reported
+/// (`leg.timeout`); a call without media or signalling for
+/// [finalTimeout] is deleted (`call.deleted`).
+final class MediaProxy {
+  MediaProxy({
+    required this.advertiseAddress,
+    InternetAddress? bindAddress,
+    this.portMin = 30000,
+    this.portMax = 40000,
+    this.idleTimeout = const Duration(seconds: 30),
+    this.finalTimeout = const Duration(minutes: 10),
+    this.relearnAfter = const Duration(seconds: 3),
+    String? recordingDir,
+    MediaEventLog? events,
+    DateTime Function()? clock,
+  })  : bindAddress = bindAddress ??
+            (advertiseAddress.type == InternetAddressType.IPv6
+                ? InternetAddress.anyIPv6
+                : InternetAddress.anyIPv4),
+        recordingDir = recordingDir ??
+            '${Directory.systemTemp.path}${Platform.pathSeparator}'
+                'rtpengine_dart',
+        events = events ?? MediaEventLog(clock: clock),
+        _clock = clock ?? DateTime.now {
+    if (portMin < 1 || portMax > 65535 || portMax - portMin < 3) {
+      throw ArgumentError('the port range $portMin-$portMax is too small');
+    }
+    _next = _firstPort;
+  }
+
+  /// The address put in rewritten SDP.
+  final InternetAddress advertiseAddress;
+
+  /// The address media sockets bind to.
+  final InternetAddress bindAddress;
+  final int portMin;
+  final int portMax;
+  final Duration idleTimeout;
+  final Duration finalTimeout;
+  final Duration relearnAfter;
+
+  /// Where recordings (pcap) go.
+  final String recordingDir;
+  final MediaEventLog events;
+  final DateTime Function() _clock;
+
+  final Map<String, _Call> _calls = {};
+  final Set<int> _usedPorts = {};
+  final Map<String, Future<void>> _locks = {};
+  late int _next;
+  Timer? _sweeper;
+  var _relayed = 0;
+  var _relayedBytes = 0;
+  var _dropped = 0;
+  var _closed = false;
+
+  int get _firstPort => portMin.isEven ? portMin : portMin + 1;
+
+  /// Call-IDs of the calls the anchor has, oldest first.
+  List<String> get callIds => _calls.keys.toList();
+
+  /// The offer from [fromTag]; returns it rewritten for the other side.
+  /// Repeating an offer (a retransmission) returns the same SDP.
+  Future<String> offer({
+    required String callId,
+    required String fromTag,
+    required String sdp,
+    OfferAnswerFlags flags = const OfferAnswerFlags(),
+  }) =>
+      _serial(callId, () async {
+        final parsed = _parse(sdp, flags);
+        final call = _calls.putIfAbsent(callId, () => _Call(callId, _clock()));
+        call.lastActivity = _clock();
+        _sweeper ??= Timer.periodic(const Duration(seconds: 1), (_) => sweep());
+        final leg = call.legs.putIfAbsent(fromTag, () => _Leg(fromTag));
+        if (leg.sdpIn == sdp && leg.sdpOut != null) return leg.sdpOut!;
+        final other = call.otherThan(leg) ?? (call.legs[''] = _Leg(''));
+        return _take(call, leg, other, parsed, sdp, flags);
+      });
+
+  /// The answer from [toTag] to [fromTag]'s offer; returns it rewritten
+  /// for [fromTag].
+  Future<String> answer({
+    required String callId,
+    required String fromTag,
+    required String toTag,
+    required String sdp,
+    OfferAnswerFlags flags = const OfferAnswerFlags(),
+  }) =>
+      _serial(callId, () async {
+        final parsed = _parse(sdp, flags);
+        final call = _calls[callId];
+        if (call == null) throw const MediaProxyException(404, 'Unknown call');
+        final offerer = call.legs[fromTag];
+        if (offerer == null) {
+          throw MediaProxyException(404, 'Unknown leg $fromTag');
+        }
+        call.lastActivity = _clock();
+        var leg = call.legs[toTag];
+        if (leg == null) {
+          // The side the offer went to, named now.
+          leg = call.legs.remove('') ?? _Leg(toTag);
+          leg.tag = toTag;
+          call.legs[toTag] = leg;
+        }
+        if (leg.sdpIn == sdp && leg.sdpOut != null) return leg.sdpOut!;
+        return _take(call, leg, offerer, parsed, sdp, flags);
+      });
+
+  /// Deletes call [callId], or only its leg [tag]; returns what was
+  /// deleted (empty when it wasn't there: deleting twice is harmless).
+  Future<List<String>> delete(String callId, {String? tag}) =>
+      _serial(callId, () async {
+        final call = _calls[callId];
+        if (call == null) return const <String>[];
+        if (tag != null) {
+          final leg = call.legs.remove(tag);
+          if (leg == null) return const <String>[];
+          _closeLeg(leg);
+          return [tag];
+        }
+        await _deleteCall(call, reason: 'deleted');
+        return [callId];
+      });
+
+  /// The call as `GET /calls/{id}` shows it; `null` when unknown.
+  Map<String, Object?>? describe(String callId) {
+    final call = _calls[callId];
+    if (call == null) return null;
+    return {
+      'callId': callId,
+      'createdAt': call.createdAt.toUtc().toIso8601String(),
+      'legStats': {for (final l in call.legs.values) l.tag: l.toJson()},
+      if (call.recorder case final r?) 'recording': r.path,
+    };
+  }
+
+  /// Blocks or unblocks media or DTMF from leg [tag].
+  void block(
+    String callId,
+    String tag, {
+    required bool dtmf,
+    required bool blocked,
+  }) {
+    final leg = _leg(callId, tag);
+    if (dtmf) {
+      leg.blockDtmf = blocked;
+    } else {
+      leg.blockMedia = blocked;
+    }
+  }
+
+  /// Starts recording [callId] to a pcap file; returns its path.
+  Future<String> startRecording(String callId) => _serial(callId, () async {
+        final call = _call(callId);
+        final existing = call.recorder;
+        if (existing != null) return existing.path;
+        await Directory(recordingDir).create(recursive: true);
+        final safe = callId.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+        final path = '$recordingDir${Platform.pathSeparator}'
+            '$safe-${_clock().millisecondsSinceEpoch}.pcap';
+        final r = await PcapRecorder.open(path);
+        call.recorder = r;
+        return path;
+      });
+
+  /// Stops recording [callId]; returns the file, `null` when it wasn't
+  /// recording.
+  Future<String?> stopRecording(String callId) => _serial(callId, () async {
+        final call = _call(callId);
+        final r = call.recorder;
+        call.recorder = null;
+        await r?.close();
+        return r?.path;
+      });
+
+  /// Sends DTMF [event] (`0`-`9`, `*`, `#`, `A`-`D`) to leg [tag] as RFC
+  /// 4733 packets on its audio stream, for [durationMs]. Returns once
+  /// the first packet is sent.
+  Future<void> injectDtmf(
+    String callId, {
+    required String tag,
+    required String event,
+    int durationMs = 200,
+    int volume = 10,
+  }) async {
+    final code = _dtmfCodes[event.toUpperCase()];
+    if (code == null) {
+      throw MediaProxyException(400, 'not a DTMF event: "$event"');
+    }
+    if (durationMs < 20 || durationMs > 5000) {
+      throw const MediaProxyException(400, 'durationMs is 20..5000');
+    }
+    final leg = _leg(callId, tag);
+    final sdp = leg.sdp;
+    final i = sdp?.media.indexWhere((m) => m.type == 'audio') ?? -1;
+    if (sdp == null || i < 0 || i >= leg.sides.length) {
+      throw MediaProxyException(409, 'leg $tag has no audio');
+    }
+    final te = sdp.media[i].telephoneEvents;
+    if (te.isEmpty) {
+      throw MediaProxyException(409, 'leg $tag did not offer telephone-event');
+    }
+    final pt = te.keys.first;
+    // Timestamp units per 50 ms at the event's clock rate.
+    final step = te[pt]! ~/ 20;
+    final side = leg.sides[i];
+    final host = side.rtpHost;
+    final port = side.rtpPort;
+    if (host == null || port == null || port == 0) {
+      throw MediaProxyException(409, 'leg $tag has no media address yet');
+    }
+    final rng = Random();
+    final ssrc = side.ssrc ?? rng.nextInt(1 << 32);
+    final ts = side.ssrc == null ? rng.nextInt(1 << 32) : (side.ts + step);
+    final steps = max(1, durationMs ~/ 50);
+
+    void send(int duration, {required bool end, required bool marker}) {
+      side.seqShift = (side.seqShift + 1) & 0xffff;
+      side.seq = (side.seq + 1) & 0xffff;
+      side.ssrc ??= ssrc;
+      final p = ByteData(16)
+        ..setUint8(0, 0x80)
+        ..setUint8(1, (marker ? 0x80 : 0) | pt)
+        ..setUint16(2, side.seq)
+        ..setUint32(4, ts)
+        ..setUint32(8, ssrc)
+        ..setUint8(12, code)
+        ..setUint8(13, (end ? 0x80 : 0) | (volume & 0x3f))
+        ..setUint16(14, min(duration, 0xffff));
+      side.rtpOut.send(p.buffer.asUint8List(), host, port);
+      leg
+        ..packetsOut += 1
+        ..bytesOut += 16;
+    }
+
+    // A packet every 50 ms with the duration so far; the end three times.
+    send(step, end: false, marker: true);
+    unawaited(() async {
+      for (var k = 2; k <= steps; k++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        send(k * step, end: false, marker: false);
+      }
+      for (var k = 0; k < 3; k++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        send(steps * step, end: true, marker: false);
+      }
+    }());
+  }
+
+  static const _dtmfCodes = {
+    '0': 0, '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, //
+    '8': 8, '9': 9, '*': 10, '#': 11, 'A': 12, 'B': 13, 'C': 14, 'D': 15,
+  };
+
+  /// Counters for `GET /stats`.
+  Map<String, Object?> stats() => {
+        'calls': _calls.length,
+        'legs': _calls.values.fold<int>(0, (n, c) => n + c.legs.length),
+        'portsInUse': _usedPorts.length * 2,
+        'portsFree':
+            (portMax - _firstPort + 1) ~/ 2 * 2 - _usedPorts.length * 2,
+        'packetsRelayed': _relayed,
+        'bytesRelayed': _relayedBytes,
+        'packetsDropped': _dropped,
+        'recording': _calls.values.where((c) => c.recorder != null).length,
+      };
+
+  /// Reports idle legs and deletes dead calls; runs every second.
+  void sweep() {
+    final now = _clock();
+    for (final call in _calls.values.toList()) {
+      if (now.difference(call.lastActivity) >= finalTimeout) {
+        unawaited(_serial(call.id, () => _deleteCall(call, reason: 'timeout')));
+        continue;
+      }
+      for (final leg in call.legs.values) {
+        final last = leg.lastPacketAt;
+        if (last == null || leg.timeoutReported) continue;
+        final silence = now.difference(last);
+        if (silence < idleTimeout) continue;
+        leg.timeoutReported = true;
+        final side = leg.sides.firstOrNull;
+        events.add(
+          MediaEventKind.legTimeout,
+          call.id,
+          tag: leg.tag,
+          fields: {
+            'silenceMs': silence.inMilliseconds,
+            'thresholdMs': idleTimeout.inMilliseconds,
+            if (side?.rtpHost case final h?)
+              'peerAddress': '${h.address}:${side!.rtpPort}',
+          },
+        );
+      }
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    _sweeper?.cancel();
+    for (final call in _calls.values.toList()) {
+      await _deleteCall(call, reason: 'shutdown');
+    }
+    await events.close();
+  }
+
+  // ---- internals ----------------------------------------------------
+
+  Future<T> _serial<T>(String callId, Future<T> Function() body) {
+    if (_closed) {
+      return Future.error(const MediaProxyException(503, 'shutting down'));
+    }
+    final before = _locks[callId] ?? Future<void>.value();
+    final run = before.then((_) => body());
+    final done = run.then<void>((_) {}, onError: (Object _) {});
+    _locks[callId] = done;
+    unawaited(done.then((_) {
+      if (identical(_locks[callId], done)) _locks.remove(callId);
+    }));
+    return run;
+  }
+
+  _Call _call(String callId) =>
+      _calls[callId] ?? (throw const MediaProxyException(404, 'Unknown call'));
+
+  _Leg _leg(String callId, String tag) =>
+      _call(callId).legs[tag] ??
+      (throw const MediaProxyException(404, 'Unknown leg'));
+
+  Sdp _parse(String text, OfferAnswerFlags flags) {
+    final Sdp sdp;
+    try {
+      sdp = Sdp.parse(text);
+    } on FormatException catch (e) {
+      throw MediaProxyException(400, 'bad SDP: ${e.message}');
+    }
+    if (flags.iceLite) {
+      throw const MediaProxyException(
+          501, 'iceLite: ICE-lite is not implemented yet');
+    }
+    for (final m in sdp.media) {
+      if (m.port == 0) continue;
+      final want = flags.transportProtocol;
+      if (want != null && want != m.proto) {
+        throw MediaProxyException(
+          501,
+          'converting ${m.proto} to $want is not implemented yet',
+        );
+      }
+      if (flags.rtcpMux == true && !m.has('rtcp-mux')) {
+        throw const MediaProxyException(
+            501, 'rtcpMux: adding rtcp-mux is not implemented yet');
+      }
+    }
+    final family = flags.addressFamily;
+    if (family != null) {
+      final ours =
+          advertiseAddress.type == InternetAddressType.IPv6 ? 'IP6' : 'IP4';
+      if (family != ours) {
+        throw MediaProxyException(
+            501, 'addressFamily $family: the anchor advertises $ours');
+      }
+    }
+    return sdp;
+  }
+
+  /// Takes [sender]'s SDP: where its media goes, and the SDP its peer
+  /// gets (pointing at [other]'s ports).
+  Future<String> _take(
+    _Call call,
+    _Leg sender,
+    _Leg other,
+    Sdp sdp,
+    String raw,
+    OfferAnswerFlags flags,
+  ) async {
+    final n = sdp.media.length;
+    for (final leg in [sender, other]) {
+      while (leg.sides.length < n) {
+        final index = leg.sides.length;
+        final side = await _allocate();
+        leg.sides.add(side);
+        _listen(call, leg, index, side);
+      }
+    }
+    sender
+      ..sdp = sdp
+      ..label = flags.label ?? sender.label
+      ..srtp = sdp.media.any((m) => m.proto.contains('SAVP'))
+      ..dtmfPts = {
+        for (final m in sdp.media)
+          if (m.type == 'audio') ...m.telephoneEvents.keys,
+      };
+    for (var i = 0; i < n; i++) {
+      await _target(sender.sides[i], sdp, sdp.media[i]);
+    }
+
+    final out = Sdp.parse(raw);
+    final c = 'c=${connectionField(advertiseAddress)}';
+    for (var i = 0; i < n; i++) {
+      final m = out.media[i];
+      if (m.port != 0) m.port = other.sides[i].port;
+      m
+        ..setConnection(c)
+        ..removeAttributes('rtcp');
+      for (final a in _iceAttributes) {
+        m.removeAttributes(a);
+      }
+    }
+    final session = out.session;
+    session.removeWhere(
+      (l) => _iceAttributes.any((a) => l == 'a=$a' || l.startsWith('a=$a:')),
+    );
+    for (var i = 0; i < session.length; i++) {
+      final l = session[i];
+      if (flags.replaceSessionConnection && l.startsWith('c=')) {
+        session[i] = c;
+      } else if (flags.replaceOrigin && l.startsWith('o=')) {
+        final parts = l.split(' ');
+        if (parts.length >= 6) {
+          final f = connectionField(advertiseAddress).split(' ');
+          parts[parts.length - 2] = f[1];
+          parts[parts.length - 1] = f[2];
+          session[i] = parts.join(' ');
+        }
+      }
+    }
+    final text = out.toString();
+    sender
+      ..sdpIn = raw
+      ..sdpOut = text;
+    return text;
+  }
+
+  static const _iceAttributes = [
+    'candidate',
+    'ice-ufrag',
+    'ice-pwd',
+    'ice-options',
+    'ice-lite',
+    'end-of-candidates',
+    'remote-candidates',
+  ];
+
+  /// Where [side]'s endpoint gets media, from its SDP. A change of SDP
+  /// address undoes what was learnt from packets.
+  Future<void> _target(_Side side, Sdp sdp, SdpMedia m) async {
+    final addr = m.connectionAddress ?? sdp.connectionAddress;
+    final key = '$addr ${m.port}';
+    if (key == side.sdpKey) return;
+    side.sdpKey = key;
+    side.rtpLatched = false;
+    side.rtcpLatched = false;
+    final host = addr == null || m.port == 0 ? null : await _resolve(addr);
+    if (host == null || isWildcard(host)) {
+      // Held, disabled, or unknown: send nothing until packets arrive.
+      side
+        ..rtpHost = null
+        ..rtpPort = null
+        ..rtcpHost = null
+        ..rtcpPort = null;
+      return;
+    }
+    final rtcp = m.rtcp;
+    side
+      ..rtpHost = host
+      ..rtpPort = m.port
+      ..rtcpHost = rtcp?.address == null
+          ? host
+          : (await _resolve(rtcp!.address!) ?? host)
+      ..rtcpPort = m.has('rtcp-mux') ? m.port : (rtcp?.port ?? m.port + 1);
+  }
+
+  static Future<InternetAddress?> _resolve(String host) async {
+    final ip = InternetAddress.tryParse(host);
+    if (ip != null) return ip;
+    try {
+      return (await InternetAddress.lookup(host)).firstOrNull;
+    } on SocketException {
+      return null;
+    }
+  }
+
+  Future<_Side> _allocate() async {
+    final pairs = (portMax - _firstPort + 1) ~/ 2;
+    for (var tries = 0; tries < pairs; tries++) {
+      final p = _next;
+      _next += 2;
+      if (_next + 1 > portMax) _next = _firstPort;
+      if (_usedPorts.contains(p)) continue;
+      final RawDatagramSocket rtp;
+      try {
+        rtp = await RawDatagramSocket.bind(bindAddress, p);
+      } on SocketException {
+        continue;
+      }
+      try {
+        final rtcp = await RawDatagramSocket.bind(bindAddress, p + 1);
+        _usedPorts.add(p);
+        return _Side(p, rtp, rtcp);
+      } on SocketException {
+        rtp.close();
+      }
+    }
+    throw const MediaProxyException(503, 'no free media ports');
+  }
+
+  void _listen(_Call call, _Leg leg, int index, _Side side) {
+    for (final rtcp in [false, true]) {
+      final socket = rtcp ? side.rtcp : side.rtp;
+      socket.listen((ev) {
+        if (ev == RawSocketEvent.write) {
+          (rtcp ? side.rtcpOut : side.rtpOut).flush();
+          return;
+        }
+        if (ev != RawSocketEvent.read) return;
+        Datagram? dg;
+        while ((dg = socket.receive()) != null) {
+          _onPacket(call, leg, index, side, dg!, rtcp: rtcp);
+        }
+      });
+    }
+  }
+
+  void _onPacket(
+    _Call call,
+    _Leg leg,
+    int index,
+    _Side side,
+    Datagram dg, {
+    required bool rtcp,
+  }) {
+    final now = _clock();
+    final data = dg.data;
+    call.recorder?.record(
+      dg.address,
+      dg.port,
+      advertiseAddress,
+      rtcp ? side.port + 1 : side.port,
+      data,
+      now,
+    );
+    if (rtcp) {
+      side
+        ..rtcpHost = dg.address
+        ..rtcpPort = dg.port
+        ..rtcpLatched = true;
+    } else if (!_learn(call, leg, side, dg, now)) {
+      return _drop(leg);
+    }
+    leg
+      ..packetsIn += 1
+      ..bytesIn += data.length
+      ..lastPacketAt = now
+      ..timeoutReported = false;
+    call.lastActivity = now;
+    if (leg.blockMedia) return _drop(leg);
+    final isRtp = !rtcp && _isRtp(data);
+    if (isRtp && leg.blockDtmf && leg.dtmfPts.contains(data[1] & 0x7f)) {
+      return _drop(leg);
+    }
+    final peer = call.otherThan(leg);
+    if (peer == null || index >= peer.sides.length) return _drop(leg);
+    final out = peer.sides[index];
+    final host = rtcp ? out.rtcpHost : out.rtpHost;
+    final port = rtcp ? out.rtcpPort : out.rtpPort;
+    if (host == null || port == null || port == 0) return _drop(leg);
+    final bytes = isRtp ? out.egress(data) : data;
+    (rtcp ? out.rtcpOut : out.rtpOut).send(bytes, host, port);
+    peer
+      ..packetsOut += 1
+      ..bytesOut += bytes.length;
+    _relayed++;
+    _relayedBytes += bytes.length;
+  }
+
+  void _drop(_Leg leg) {
+    leg.packetsDropped++;
+    _dropped++;
+  }
+
+  /// Symmetric RTP: whether to take a packet from [dg]'s source.
+  bool _learn(_Call call, _Leg leg, _Side side, Datagram dg, DateTime now) {
+    final src = dg.address;
+    if (!side.rtpLatched) {
+      side
+        ..rtpHost = src
+        ..rtpPort = dg.port
+        ..rtpLatched = true
+        ..rtpSeenAt = now;
+      return true;
+    }
+    if (side.rtpHost == src && side.rtpPort == dg.port) {
+      side.rtpSeenAt = now;
+      return true;
+    }
+    final quiet = now.difference(side.rtpSeenAt!) >= relearnAfter;
+    final from = '${src.address}:${dg.port}';
+    if (quiet || side.lastRejected != from) {
+      events.add(
+        MediaEventKind.legPeerRelearn,
+        call.id,
+        tag: leg.tag,
+        fields: {
+          'peerAddress': from,
+          'previousAddress': '${side.rtpHost!.address}:${side.rtpPort}',
+          'rejected': !quiet,
+        },
+      );
+    }
+    if (!quiet) {
+      if (side.lastRejected != from) leg.peerRelearnRejections++;
+      side.lastRejected = from;
+      return false;
+    }
+    side
+      ..rtpHost = src
+      ..rtpPort = dg.port
+      ..rtpSeenAt = now
+      ..lastRejected = null;
+    return true;
+  }
+
+  static bool _isRtp(Uint8List d) =>
+      d.length >= 12 && d[0] >> 6 == 2 && (d[1] < 192 || d[1] > 223);
+
+  Future<void> _deleteCall(_Call call, {required String reason}) async {
+    if (!identical(_calls[call.id], call)) return;
+    _calls.remove(call.id);
+    for (final leg in call.legs.values) {
+      _closeLeg(leg);
+    }
+    await call.recorder?.close();
+    events.add(
+      MediaEventKind.callDeleted,
+      call.id,
+      fields: {'reason': reason},
+    );
+    if (_calls.isEmpty) {
+      _sweeper?.cancel();
+      _sweeper = null;
+    }
+  }
+
+  void _closeLeg(_Leg leg) {
+    for (final s in leg.sides) {
+      s.close();
+      _usedPorts.remove(s.port);
+    }
+    leg.sides.clear();
+  }
+}
+
+final class _Call {
+  _Call(this.id, this.createdAt) : lastActivity = createdAt;
+
+  final String id;
+  final DateTime createdAt;
+  DateTime lastActivity;
+  final Map<String, _Leg> legs = {};
+  PcapRecorder? recorder;
+
+  /// The leg [leg] talks to: the latest other one.
+  _Leg? otherThan(_Leg leg) =>
+      legs.values.where((l) => !identical(l, leg)).lastOrNull;
+}
+
+final class _Leg {
+  _Leg(this.tag);
+
+  String tag;
+  String? label;
+  final List<_Side> sides = [];
+  Sdp? sdp;
+  String? sdpIn;
+  String? sdpOut;
+  bool srtp = false;
+  Set<int> dtmfPts = {};
+  bool blockMedia = false;
+  bool blockDtmf = false;
+  int packetsIn = 0;
+  int packetsOut = 0;
+  int packetsDropped = 0;
+  int bytesIn = 0;
+  int bytesOut = 0;
+  int peerRelearnRejections = 0;
+  DateTime? lastPacketAt;
+  bool timeoutReported = false;
+
+  Map<String, Object?> toJson() {
+    final s = sides.firstOrNull;
+    return {
+      'packetsIn': packetsIn,
+      'packetsOut': packetsOut,
+      'packetsDropped': packetsDropped,
+      'bytesIn': bytesIn,
+      'bytesOut': bytesOut,
+      if (s?.rtpHost case final h?) 'peerAddress': h.address,
+      if (s?.rtpPort case final p?) 'peerRtpPort': p,
+      if (s?.rtcpPort case final p?) 'peerRtcpPort': p,
+      if (s != null) 'localRtpPort': s.port,
+      if (lastPacketAt case final t?)
+        'lastPacketAt': t.toUtc().toIso8601String(),
+      'peerRelearnRejections': peerRelearnRejections,
+      'srtp': srtp,
+      'dtls': false,
+      'ice': false,
+      'blockedMedia': blockMedia,
+      'blockedDtmf': blockDtmf,
+      if (label != null) 'label': label,
+    };
+  }
+}
+
+/// One media section of a leg: the anchor's RTP and RTCP sockets the
+/// leg's endpoint sends to (and receives from), and where that endpoint
+/// is.
+final class _Side {
+  _Side(this.port, this.rtp, this.rtcp)
+      : rtpOut = UdpSendQueue(rtp),
+        rtcpOut = UdpSendQueue(rtcp);
+
+  final int port;
+  final RawDatagramSocket rtp;
+  final RawDatagramSocket rtcp;
+  final UdpSendQueue rtpOut;
+  final UdpSendQueue rtcpOut;
+
+  String? sdpKey;
+  InternetAddress? rtpHost;
+  int? rtpPort;
+  InternetAddress? rtcpHost;
+  int? rtcpPort;
+  bool rtpLatched = false;
+  bool rtcpLatched = false;
+  DateTime? rtpSeenAt;
+  String? lastRejected;
+
+  // The RTP stream sent to the endpoint, for injected packets.
+  int? ssrc;
+  int seq = 0;
+  int ts = 0;
+
+  /// Sequence numbers taken by injected packets: added to relayed ones.
+  int seqShift = 0;
+
+  /// Relays [d] to the endpoint: renumbered after injected packets.
+  Uint8List egress(Uint8List d) {
+    var out = d;
+    final view = ByteData.sublistView(d);
+    var s = view.getUint16(2);
+    if (seqShift != 0) {
+      out = Uint8List.fromList(d);
+      s = (s + seqShift) & 0xffff;
+      ByteData.sublistView(out).setUint16(2, s);
+    }
+    ssrc = view.getUint32(8);
+    ts = view.getUint32(4);
+    seq = s;
+    return out;
+  }
+
+  void close() {
+    rtp.close();
+    rtcp.close();
+  }
+}
