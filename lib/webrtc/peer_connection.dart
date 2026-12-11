@@ -356,6 +356,7 @@ class RTCPeerConnection {
       streamIds: [for (final s in streams) s.id],
     );
     _transceivers.add(t);
+    _installHooks(t);
     _scheduleNegotiationNeeded();
     return t;
   }
@@ -578,8 +579,14 @@ class RTCPeerConnection {
         _pendingLocalDescription = null;
         _pendingRemoteDescription = null;
         _setSignalingState(RTCSignalingState.stable);
-        _setIceConnectionState(RTCIceConnectionState.checking);
-        _setConnectionState(RTCPeerConnectionState.connecting);
+        // Only the first negotiation moves the connection forward; a
+        // renegotiation of a live connection must not regress its state.
+        if (_iceConnectionState == RTCIceConnectionState.newState) {
+          _setIceConnectionState(RTCIceConnectionState.checking);
+        }
+        if (_connectionState == RTCPeerConnectionState.newState) {
+          _setConnectionState(RTCPeerConnectionState.connecting);
+        }
         break;
       case RTCSdpType.pranswer:
         _expectSignalingIn({
@@ -872,6 +879,7 @@ class RTCPeerConnection {
           direction: RTCRtpTransceiverDirection.recvonly,
         );
         _transceivers.add(match);
+        _installHooks(match);
       }
       match.mid ??= mid;
     }
@@ -887,25 +895,42 @@ class RTCPeerConnection {
   SdpCodec _fallbackCodec(MediaKind kind) =>
       kind == MediaKind.video ? Vp8Codec() : PcmuCodec();
 
+  /// Transceivers whose remote side currently sends; `onTrack` fires when
+  /// one joins this set.
+  final Set<RTCRtpTransceiver> _remoteSending = {};
+
   void _fireTrackEventsForRemote(RTCSessionDescription description) {
     if (description.type == RTCSdpType.rollback) return;
-    final cb = onTrack;
-    if (cb == null) return;
-    final stream = MediaStream(id: _streamId);
+    final sections = <String, Map<String, dynamic>>{};
+    for (final m in parseSdp(description.sdp).mediaList) {
+      final mid = m['mid']?.toString();
+      if (mid != null) sections[mid] = m;
+    }
     for (final t in _transceivers) {
-      if (t.direction == RTCRtpTransceiverDirection.sendonly ||
-          t.direction == RTCRtpTransceiverDirection.inactive ||
-          t.direction == RTCRtpTransceiverDirection.stopped) {
+      final m = t.mid == null ? null : sections[t.mid];
+      final remoteDir = '${m?['direction'] ?? 'sendrecv'}';
+      final receiving = m != null &&
+          '${m['port']}' != '0' &&
+          (remoteDir == 'sendrecv' || remoteDir == 'sendonly') &&
+          (t.direction == RTCRtpTransceiverDirection.sendrecv ||
+              t.direction == RTCRtpTransceiverDirection.recvonly);
+      if (!receiving) {
+        _remoteSending.remove(t);
         continue;
       }
-      // The receiver track is created on first arrival of remote media in
-      // a real impl; we synthesize it here so call sites receive an event.
-      t.receiver.track ??= MediaStreamTrack(kind: t.kind);
-      cb(RTCTrackEvent(
+      if (!_remoteSending.add(t)) continue;
+
+      // `a=msid:<stream> <track>`; "-" means no stream.
+      final msid = '${m['msid'] ?? ''}'.trim().split(' ');
+      final streamId =
+          msid.first.isNotEmpty && msid.first != '-' ? msid.first : _streamId;
+      t.receiver.track ??= MediaStreamTrack(
+          kind: t.kind, id: msid.length > 1 ? msid[1] : null);
+      onTrack?.call(RTCTrackEvent(
         track: t.receiver.track!,
         receiver: t.receiver,
         transceiver: t,
-        streams: [stream],
+        streams: [MediaStream(id: streamId)],
       ));
     }
   }
@@ -975,16 +1000,9 @@ class RTCPeerConnection {
 
   void _onTransportSecure(RtcPeerTransport peer) {
     _activePeer ??= peer;
-    // Install the per-sender hook so RTCRtpSender.send actually flows.
-    final p = _activePeer!;
+    // Install the per-sender hooks so RTCRtpSender.send actually flows.
     for (final t in _transceivers) {
-      t.sender.sendHook = (Uint8List rtp) {
-        _demux.noteSentRtp(t, rtp);
-        return _transport!.sendRtp(p, rtp);
-      };
-      Future<bool> rtcp(Uint8List b) => _transport!.sendRtcp(p, b);
-      t.sender.rtcpHook = rtcp;
-      t.receiver.rtcpHook = rtcp;
+      _installHooks(t);
     }
     _setIceConnectionState(RTCIceConnectionState.connected);
     _setConnectionState(RTCPeerConnectionState.connected);
@@ -1052,6 +1070,27 @@ class RTCPeerConnection {
         t.receiver.deliverRtcp(rest);
       }
     }
+  }
+
+  /// Wire [t]'s RTP/RTCP hooks to the secured peer. Called when DTLS
+  /// completes and for every transceiver added afterwards, so tracks added
+  /// by renegotiation can send too.
+  void _installHooks(RTCRtpTransceiver t) {
+    final p = _activePeer;
+    if (p == null) return;
+    t.sender.sendHook = (Uint8List rtp) {
+      final tr = _transport;
+      if (tr == null) return Future.value(false);
+      _demux.noteSentRtp(t, rtp);
+      return tr.sendRtp(p, rtp);
+    };
+    Future<bool> rtcp(Uint8List b) {
+      final tr = _transport;
+      return tr == null ? Future.value(false) : tr.sendRtcp(p, b);
+    }
+
+    t.sender.rtcpHook = rtcp;
+    t.receiver.rtcpHook = rtcp;
   }
 
   void _reconfigureDemux() {
