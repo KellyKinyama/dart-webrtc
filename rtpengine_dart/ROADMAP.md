@@ -92,7 +92,7 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
   is whatever `DtlsSession` does (not tested under loss); the
   `peer_connection.dart` round trip moves to W4 with the browsers.
 
-## W3. Protocol conversion (L)
+## W3. Protocol conversion (L) ✅
 
 - SDP surgery both ways: `RTP/AVP` ↔ `UDP/TLS/RTP/SAVPF` (add or remove
   ICE, fingerprint, setup, rtcp-mux, `a=mid`, `a=rtcp-fb`, BUNDLE for a
@@ -108,6 +108,38 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
   `sip_proxy` anchoring example with a WebRTC client on one side and a
   plain RTP phone on the other, audio both ways.
 
+- **Done:** SDES termination with the SRTP of dart_pabx's `pabx_rtp`
+  (`sdes_srtp.dart`, a third copy after flutter_sip_ua's, kept in step;
+  AES-CM and HMAC-SHA1, replay window, ROC), `pointycastle` now a direct
+  dependency. Conversions between any two of plain RTP, SDES-SRTP and
+  DTLS-SRTP; SRTP is terminated on each side whose kind differs from
+  its peer's, and two sides of the same kind are still relayed
+  untouched. Toward an SDES side the anchor uses its own key (one per
+  media, kept across re-INVITEs): an offer carries
+  `AES_CM_128_HMAC_SHA1_80` with tag 1, an answer the first suite of
+  the offer it supports, under the offer's tag; the side's own
+  `a=crypto` keys what it sends, and a new key in a re-INVITE re-keys
+  only the inbound direction. An answer now always goes back in the
+  protocol its offer came in (RFC 3264): `transportProtocol` is
+  ignored on answers, and an answer gets `rtcp-mux` or ICE only if
+  its offer had them, so `MediaAnchor`'s defaults (sent on offers and
+  answers alike) are right both ways. RTCP to a non-muxed SRTP side
+  goes to its RTCP port (W2 sent everything on the RTP port). Refused:
+  an SDES side with no supported `a=crypto` (AES-256, MKI, session
+  parameters: 501), an SDES answer without the offered tag (400),
+  other protocols (501), all before any state changes. Stats add
+  `sdes` and `sdesKeyed`. Tests: SDES to plain both ways with RTCP,
+  suite selection, a re-key, SDES to a DTLS browser, the refusals;
+  the exit is `sip_media`'s `rtpengine_webrtc_test`, which drives the
+  real engine through `MediaAnchor` with its defaults (a plain phone,
+  and dart-webrtc's DTLS and SRTP clients as the browser), rather
+  than the `sip_proxy` demo, whose SIP adds nothing to the media.
+- **Not done (moved to W4):** RTCP translation (feedback the SIP side
+  can't use is passed on as it is); SSRC continuity when one side
+  restarts its stream; AES-256 and GCM SDES suites; ICE in the exit
+  test (the browser there latches like a phone, since the test
+  client doesn't do ICE).
+
 ## W4. Browser interop and hardening (M)
 
 - A real Chrome (headless, through Playwright) calls a flutter_sip_ua
@@ -122,6 +154,10 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
 
 - dart_pabx has its own media engine for its calls; whether its WSS
   softphones go through rtpengine_dart for WebRTC browsers, or the
-  engine gets the same termination code, is decided at W3.
+  engine gets the same termination code, was to be decided at W3 and
+  is still open. Both now have the same pieces: the engine already
+  terminates SDES (Teams); `dtls_srtp.dart` is self-contained and
+  could be shared the way `sdes_srtp.dart` is. Decide with W4, when a
+  real browser is on the line.
 - The DTLS client role (`a=setup:active`) only if a browser or gateway
   needs it.

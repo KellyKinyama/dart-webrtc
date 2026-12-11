@@ -20,13 +20,15 @@ it stops 30 s after its last check (consent, RFC 7675). A side that
 offered `rtcp-mux` gets it accepted, and RTCP is joined onto or split
 from its RTP flow as the other side needs.
 
-`transportProtocol` converts between WebRTC's DTLS-SRTP
-(`UDP/TLS/RTP/SAVPF`) and plain RTP (`RTP/AVP`): the anchor is the DTLS
-server toward the DTLS side (its own certificate's `a=fingerprint`,
-`a=setup:actpass` or `passive`, rtcp-mux, ICE-lite), decrypts what that
-side sends and encrypts what it gets, and the plain side sees an ordinary
-RTP SDP. Stats show `dtls`, `dtlsConnected`, `dtlsHandshakeMs` and
-`decryptFailures`.
+`transportProtocol` on an offer converts between plain RTP (`RTP/AVP`),
+SDES-SRTP (`RTP/SAVP`) and WebRTC's DTLS-SRTP (`UDP/TLS/RTP/SAVPF`); the
+answer goes back in the protocol the offer came in. Toward a DTLS side
+the anchor is the DTLS server (its own certificate's `a=fingerprint`,
+`a=setup:actpass` or `passive`, rtcp-mux, ICE-lite); toward an SDES side
+it sends its own `a=crypto` key (`AES_CM_128_HMAC_SHA1_80` or `_32`).
+It decrypts what a terminated side sends and encrypts what it gets, and
+a plain side sees an ordinary RTP SDP. Stats show `dtls`, `sdes`,
+`dtlsConnected`, `dtlsHandshakeMs`, `sdesKeyed` and `decryptFailures`.
 
 ## Run it
 
@@ -94,6 +96,8 @@ See [ROADMAP.md](ROADMAP.md) for the WebRTC stages (W1–W4).
 
 Two sides that speak the same thing (RTP, SDES-SRTP, DTLS-SRTP) are
 relayed byte for byte, keys and fingerprints passing through. Refused
-with 501: SDES-SRTP conversion (`RTP/SAVP`, W3) and a DTLS side that
-wants the anchor to be the DTLS client (`a=setup:passive`). The DTLS
+with 501: protocols other than those three, SDES with only suites the
+anchor lacks (AES-256, GCM, MKI), and a DTLS side that wants the anchor
+to be the DTLS client (`a=setup:passive`). RTCP feedback is passed on
+untranslated. The DTLS
 client's certificate is not yet checked against its `a=fingerprint`.

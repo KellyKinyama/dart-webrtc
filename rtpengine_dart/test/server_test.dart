@@ -110,7 +110,7 @@ void main() {
         {
           'fromTag': 'A',
           'sdp': _sdp,
-          'flags': {'transportProtocol': 'RTP/SAVP'},
+          'flags': {'transportProtocol': 'UDP/BFCP'},
         },
         501
       ),

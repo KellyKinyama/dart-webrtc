@@ -19,5 +19,6 @@ dev_dependencies:
   test: ^1.25.0
 dependencies:
   crypto: ^3.0.8
+  pointycastle: ^3.9.1
   pure_dart_webrtc:
     path: ..
