@@ -1,5 +1,14 @@
 ## 1.1.0
 
+- `RTCRtpTransceiver.setCodecPreferences` (W9): restricts and orders the
+  codecs used by offers and answers from the next negotiation (an empty
+  list resets). Answers now pick each section's codec from its own
+  transceiver's codec list instead of a list pooled across all
+  transceivers, so preferences don't leak between sections.
+  `SdpAnswerBuilder.codecsForMid` carries the per-section lists.
+- RTCP send API (W6): `RTCRtpSender.sendRtcp` / `RTCRtpReceiver.sendRtcp`
+  (typed packets, one compound datagram) and `sendRtcpBytes`; hooks are
+  installed when DTLS completes.
 - Public RTCP library `package:pure_dart_webrtc/rtcp.dart` (W1): `parseRtcp`
   / `marshalRtcp` for compound packets and typed `SenderReport`,
   `ReceiverReport`, `SourceDescription`, `Goodbye`, `TransportLayerNack`

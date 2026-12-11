@@ -147,18 +147,34 @@ class RTCRtpTransceiver {
   RTCRtpTransceiverDirection direction;
   RTCRtpTransceiverDirection? currentDirection;
 
-  /// Codecs this side prefers to negotiate, in priority order.
-  final List<SdpCodec> codecs;
+  /// Codecs this side prefers to negotiate, in priority order: the
+  /// [setCodecPreferences] list if set, otherwise the construction list.
+  List<SdpCodec> get codecs => _preferences ?? _defaultCodecs;
+
+  final List<SdpCodec> _defaultCodecs;
+  List<SdpCodec>? _preferences;
 
   bool _stopped = false;
 
   RTCRtpTransceiver({
     required this.kind,
-    required this.codecs,
+    required List<SdpCodec> codecs,
     this.direction = RTCRtpTransceiverDirection.sendrecv,
     MediaStreamTrack? sendTrack,
-  })  : sender = RTCRtpSender(track: sendTrack),
+  })  : _defaultCodecs = codecs,
+        sender = RTCRtpSender(track: sendTrack),
         receiver = RTCRtpReceiver();
+
+  /// Whether [setCodecPreferences] is in effect.
+  bool get hasCodecPreferences => _preferences != null;
+
+  /// Restrict and order the codecs negotiated for this transceiver, used by
+  /// both offers and answers from the next negotiation on (like the
+  /// browser, this does not fire negotiation-needed). An empty list
+  /// restores the defaults.
+  void setCodecPreferences(List<SdpCodec> codecs) {
+    _preferences = codecs.isEmpty ? null : List.unmodifiable(codecs);
+  }
 
   bool get stopped => _stopped;
 

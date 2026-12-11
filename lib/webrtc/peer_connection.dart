@@ -426,14 +426,20 @@ class RTCPeerConnection {
     // it again here to be safe in case the caller mutated state.
     _alignTransceiversWithOffer(offerMap);
 
+    // Each section answers from its own transceiver's codecs (W3C); the
+    // pooled list only covers sections without one.
     final supported = <SdpCodec>[];
+    final perMid = <String, List<SdpCodec>>{};
     for (final t in _transceivers) {
       supported.addAll(t.codecs);
+      final mid = t.mid;
+      if (mid != null) perMid[mid] = t.codecs;
     }
     final answer = SdpAnswerBuilder(
       offer: offerMap,
       identity: _identity,
       supportedCodecs: supported,
+      codecsForMid: perMid,
       candidates: _hostCandidates(),
       streamId: _streamId,
     ).toSdp();

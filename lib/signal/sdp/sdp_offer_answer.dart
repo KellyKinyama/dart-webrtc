@@ -205,6 +205,10 @@ class SdpAnswerBuilder {
   /// Codecs this endpoint accepts. Order is preference.
   final List<SdpCodec> supportedCodecs;
 
+  /// Per-section overrides of [supportedCodecs], keyed by `mid` (used for
+  /// `RTCRtpTransceiver.setCodecPreferences`).
+  final Map<String, List<SdpCodec>> codecsForMid;
+
   final String streamId;
   final String sessionId;
 
@@ -231,6 +235,7 @@ class SdpAnswerBuilder {
     required this.offer,
     required this.identity,
     required this.supportedCodecs,
+    this.codecsForMid = const {},
     this.candidates = const [],
     String? streamId,
     String? sessionId,
@@ -338,7 +343,9 @@ class SdpAnswerBuilder {
   String toSdp() => writeSdp(build());
 
   SdpCodec? _pickCodec(Map<String, dynamic> om) {
-    for (final cand in supportedCodecs) {
+    final candidates =
+        codecsForMid[om['mid']?.toString()] ?? supportedCodecs;
+    for (final cand in candidates) {
       for (final pt in om.payloadTypeList) {
         final r = om.rtpmapFor(pt);
         if (r == null) continue;
