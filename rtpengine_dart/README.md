@@ -72,6 +72,8 @@ been quiet for 3 s, else dropped with `rejected: true`).
 
 ## Not done yet
 
+See [ROADMAP.md](ROADMAP.md) for the WebRTC stages (W1–W4).
+
 The anchor relays bytes: RTP, SDES-SRTP and DTLS-SRTP between two peers
 that speak the same thing work, since keys and fingerprints pass through.
 What needs the engine to terminate media is refused with 501: ICE-lite
