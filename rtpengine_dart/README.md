@@ -20,6 +20,14 @@ it stops 30 s after its last check (consent, RFC 7675). A side that
 offered `rtcp-mux` gets it accepted, and RTCP is joined onto or split
 from its RTP flow as the other side needs.
 
+`transportProtocol` converts between WebRTC's DTLS-SRTP
+(`UDP/TLS/RTP/SAVPF`) and plain RTP (`RTP/AVP`): the anchor is the DTLS
+server toward the DTLS side (its own certificate's `a=fingerprint`,
+`a=setup:actpass` or `passive`, rtcp-mux, ICE-lite), decrypts what that
+side sends and encrypts what it gets, and the plain side sees an ordinary
+RTP SDP. Stats show `dtls`, `dtlsConnected`, `dtlsHandshakeMs` and
+`decryptFailures`.
+
 ## Run it
 
 ```bash
@@ -84,9 +92,8 @@ been quiet for 3 s, else dropped with `rejected: true`).
 
 See [ROADMAP.md](ROADMAP.md) for the WebRTC stages (W1–W4).
 
-The anchor relays bytes: RTP, SDES-SRTP and DTLS-SRTP between two peers
-that speak the same thing work, since keys and fingerprints pass through.
-What needs the engine to terminate media is refused with 501: protocol
-conversion (`transportProtocol` other than the SDP's, e.g. RTP/AVP to
-UDP/TLS/RTP/SAVPF for WebRTC browsers) and `rtcpMux: true` toward a side
-that didn't offer it. Those come with DTLS-SRTP termination (W2, W3).
+Two sides that speak the same thing (RTP, SDES-SRTP, DTLS-SRTP) are
+relayed byte for byte, keys and fingerprints passing through. Refused
+with 501: SDES-SRTP conversion (`RTP/SAVP`, W3) and a DTLS side that
+wants the anchor to be the DTLS client (`a=setup:passive`). The DTLS
+client's certificate is not yet checked against its `a=fingerprint`.

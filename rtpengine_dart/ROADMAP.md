@@ -50,7 +50,7 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
   after, checks never relayed, RTCP mux translation, consent expiry,
   and a phone offered ICE-lite that doesn't do it.
 
-## W2. DTLS-SRTP termination (L)
+## W2. DTLS-SRTP termination (L) ✅
 
 - Per WebRTC leg a DTLS server session (`a=setup:passive`; offers to a
   browser say `actpass`, answers from it are honoured when they make us
@@ -63,6 +63,34 @@ real-engine tests and `sip_proxy`'s `anchoring_demo` must keep passing.
 - **Exit:** the repository's own WebRTC client (`peer_connection.dart`)
   completes a handshake with the engine and media round-trips through a
   terminated leg to a plain RTP socket.
+
+- **Done:** the anchor is the DTLS server (`dtls_srtp.dart`, the only
+  file that reaches into `pure_dart_webrtc`): one self-signed ECDSA
+  certificate per process (`MediaProxy(dtlsIdentity:)` to share one),
+  records handled in arrival order, keys exported for
+  `SRTP_AEAD_AES_128_GCM`, SRTP and SRTCP through `SRTPContext`, with
+  decryption and encryption chained per media so packets keep their
+  order. Brought forward from W3, because a terminated leg needs it:
+  `transportProtocol` converts between DTLS-SRTP
+  (`UDP/TLS/RTP/SAVP(F)`) and plain `RTP/AVP(F)`: toward the DTLS side
+  our fingerprint, `setup:actpass` (offer) or `passive` (answer),
+  `a=mid`, `a=rtcp-mux` and ICE-lite; toward the plain side no
+  fingerprint, setup, tls-id, rtcp-mux, extmap, BUNDLE or
+  msid-semantic (and no `rtcp-fb` for `RTP/AVP`). `rtcpMux: true` adds
+  `a=rtcp-mux`. A DTLS peer that says `setup:passive` is refused with
+  501, as is SDES. A leg terminates only when its side speaks DTLS and
+  the other doesn't; two DTLS sides are still relayed untouched.
+  Stats: `dtls`, `srtp`, `dtlsConnected`, `dtlsHandshakeMs`,
+  `decryptFailures`. Tests use the repository's `DtlsClient` and
+  `SRTPClient` as the browser (handshake about 35 ms on loopback),
+  media both ways, the SDP both ways, `actpass` in offers, a refused
+  `passive` peer and undecryptable packets counted and dropped.
+- **Gaps:** the client's certificate is not checked against its
+  `a=fingerprint` (the DTLS server doesn't request one), so a
+  man-in-the-middle on the media path isn't detected yet; no
+  `--dtls-cert` to persist the identity; server-flight retransmission
+  is whatever `DtlsSession` does (not tested under loss); the
+  `peer_connection.dart` round trip moves to W4 with the browsers.
 
 ## W3. Protocol conversion (L)
 

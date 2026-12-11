@@ -274,7 +274,7 @@ void main() {
         callId: 'x',
         fromTag: 'a',
         sdp: alice.sdp(),
-        flags: const OfferAnswerFlags(transportProtocol: 'UDP/TLS/RTP/SAVPF'),
+        flags: const OfferAnswerFlags(transportProtocol: 'RTP/SAVP'),
       )),
       501,
     );

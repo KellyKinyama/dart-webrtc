@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'events.dart';
 import 'pcap.dart';
+import 'dtls_srtp.dart';
 import 'sdp.dart';
 import 'stun.dart';
 import 'udp_send_queue.dart';
@@ -64,12 +65,15 @@ final class OfferAnswerFlags {
   /// connectivity checks. Sides whose own SDP has ICE get it anyway.
   final bool iceLite;
 
-  /// Require `a=rtcp-mux`. Only accepted when the media already has it.
+  /// Offer `a=rtcp-mux` to the side that gets this SDP; the anchor joins
+  /// or splits RTCP as each side needs.
   final bool? rtcpMux;
 
-  /// The protocol the other side should see. Converting between
-  /// protocols (e.g. RTP/AVP to UDP/TLS/RTP/SAVPF) is not implemented
-  /// yet: only the protocol already in the SDP is accepted.
+  /// The protocol the side that gets this SDP should use. Between
+  /// DTLS-SRTP (`UDP/TLS/RTP/SAVP`, `UDP/TLS/RTP/SAVPF`) and plain RTP
+  /// (`RTP/AVP`, `RTP/AVPF`) the anchor converts, terminating DTLS-SRTP
+  /// on the DTLS side; other conversions (SDES `RTP/SAVP`) are refused
+  /// with 501.
   final String? transportProtocol;
 
   /// `IP4` or `IP6`: must be the advertised address's family.
@@ -110,7 +114,9 @@ final class MediaProxy {
     String? recordingDir,
     MediaEventLog? events,
     DateTime Function()? clock,
-  })  : bindAddress = bindAddress ??
+    DtlsIdentity? dtlsIdentity,
+  })  : _dtlsIdentity = dtlsIdentity,
+        bindAddress = bindAddress ??
             (advertiseAddress.type == InternetAddressType.IPv6
                 ? InternetAddress.anyIPv6
                 : InternetAddress.anyIPv4),
@@ -140,6 +146,11 @@ final class MediaProxy {
   final String recordingDir;
   final MediaEventLog events;
   final DateTime Function() _clock;
+
+  DtlsIdentity? _dtlsIdentity;
+
+  /// The anchor's DTLS certificate (made on first use).
+  DtlsIdentity get dtlsIdentity => _dtlsIdentity ??= DtlsIdentity();
 
   final Map<String, _Call> _calls = {};
   final Set<int> _usedPorts = {};
@@ -172,7 +183,7 @@ final class MediaProxy {
         final leg = call.legs.putIfAbsent(fromTag, () => _Leg(fromTag));
         if (leg.sdpIn == sdp && leg.sdpOut != null) return leg.sdpOut!;
         final other = call.otherThan(leg) ?? (call.legs[''] = _Leg(''));
-        return _take(call, leg, other, parsed, sdp, flags);
+        return _take(call, leg, other, parsed, sdp, flags, offer: true);
       });
 
   /// The answer from [toTag] to [fromTag]'s offer; returns it rewritten
@@ -201,7 +212,7 @@ final class MediaProxy {
           call.legs[toTag] = leg;
         }
         if (leg.sdpIn == sdp && leg.sdpOut != null) return leg.sdpOut!;
-        return _take(call, leg, offerer, parsed, sdp, flags);
+        return _take(call, leg, offerer, parsed, sdp, flags, offer: false);
       });
 
   /// Deletes call [callId], or only its leg [tag]; returns what was
@@ -325,7 +336,15 @@ final class MediaProxy {
         ..setUint8(12, code)
         ..setUint8(13, (end ? 0x80 : 0) | (volume & 0x3f))
         ..setUint16(14, min(duration, 0xffff));
-      side.rtpOut.send(p.buffer.asUint8List(), host, port);
+      final packet = p.buffer.asUint8List();
+      final dtls = side.dtls;
+      if (!leg.dtls) {
+        side.rtpOut.send(packet, host, port);
+      } else if (dtls != null && dtls.connected) {
+        side.cryptoOut = side.cryptoOut.then((_) async {
+          side.rtpOut.send(await dtls.encryptRtp(packet), host, port);
+        });
+      }
       leg
         ..packetsOut += 1
         ..bytesOut += 16;
@@ -435,15 +454,23 @@ final class MediaProxy {
     for (final m in sdp.media) {
       if (m.port == 0) continue;
       final want = flags.transportProtocol;
-      if (want != null && want != m.proto) {
+      if (want != null &&
+          want != m.proto &&
+          !(_isDtls(want) && _isPlain(m.proto) ||
+              _isPlain(want) && _isDtls(m.proto))) {
         throw MediaProxyException(
           501,
           'converting ${m.proto} to $want is not implemented yet',
         );
       }
-      if (flags.rtcpMux == true && !m.has('rtcp-mux')) {
+      if (_isDtls(m.proto) &&
+          want != null &&
+          !_isDtls(want) &&
+          m.attributes('setup').firstOrNull == 'passive') {
         throw const MediaProxyException(
-            501, 'rtcpMux: adding rtcp-mux is not implemented yet');
+          501,
+          'a=setup:passive: the anchor is only a DTLS server so far',
+        );
       }
     }
     final family = flags.addressFamily;
@@ -458,6 +485,10 @@ final class MediaProxy {
     return sdp;
   }
 
+  static bool _isDtls(String proto) => proto.startsWith('UDP/TLS/RTP/SAVP');
+  static bool _isPlain(String proto) =>
+      proto == 'RTP/AVP' || proto == 'RTP/AVPF';
+
   /// Takes [sender]'s SDP: where its media goes, and the SDP its peer
   /// gets (pointing at [other]'s ports).
   Future<String> _take(
@@ -466,8 +497,9 @@ final class MediaProxy {
     _Leg other,
     Sdp sdp,
     String raw,
-    OfferAnswerFlags flags,
-  ) async {
+    OfferAnswerFlags flags, {
+    required bool offer,
+  }) async {
     final n = sdp.media.length;
     for (final leg in [sender, other]) {
       while (leg.sides.length < n) {
@@ -493,9 +525,42 @@ final class MediaProxy {
 
     final out = Sdp.parse(raw);
     final c = 'c=${connectionField(advertiseAddress)}';
+    var toDtls = false;
     for (var i = 0; i < n; i++) {
       final m = out.media[i];
       if (m.port != 0) m.port = other.sides[i].port;
+      final want = flags.transportProtocol;
+      if (m.port != 0 && want != null && want != m.proto) {
+        if (_isDtls(want)) {
+          // To a DTLS side: the anchor's certificate, as the DTLS server.
+          toDtls = true;
+          m.removeAttributes('crypto');
+          m.lines.addAll([
+            'a=fingerprint:${dtlsIdentity.fingerprint}',
+            'a=setup:${offer ? 'actpass' : 'passive'}',
+            if (!m.has('mid')) 'a=mid:$i',
+            if (!m.has('rtcp-mux')) 'a=rtcp-mux',
+          ]);
+        } else {
+          // To a plain side: nothing of the DTLS side's transport.
+          for (final a in const [
+            'fingerprint',
+            'setup',
+            'tls-id',
+            'rtcp-mux',
+            'rtcp-rsize',
+            'extmap',
+            'extmap-allow-mixed',
+          ]) {
+            m.removeAttributes(a);
+          }
+          if (!want.endsWith('F')) m.removeAttributes('rtcp-fb');
+        }
+        m.proto = want;
+      }
+      if (m.port != 0 && flags.rtcpMux == true && !m.has('rtcp-mux')) {
+        m.lines.add('a=rtcp-mux');
+      }
       // [other] offered rtcp-mux: the anchor accepts it on its side
       // whatever [sender] does, and splits or joins RTCP between them.
       if (m.port != 0 && other.muxes(i) && !m.has('rtcp-mux')) {
@@ -512,9 +577,19 @@ final class MediaProxy {
     session.removeWhere(
       (l) => _iceAttributes.any((a) => l == 'a=$a' || l.startsWith('a=$a:')),
     );
+    final want = flags.transportProtocol;
+    if (want != null && _isPlain(want)) {
+      session.removeWhere((l) =>
+          l.startsWith('a=group:BUNDLE') ||
+          l.startsWith('a=fingerprint:') ||
+          l.startsWith('a=setup:') ||
+          l == 'a=extmap-allow-mixed' ||
+          l.startsWith('a=msid-semantic'));
+    }
     // ICE-lite toward [other] when asked, or when it is an ICE agent
     // (its own SDP had ICE); once offered, it stays for re-offers.
-    if (flags.iceLite || other.iceAgent || other.ice != null) {
+    // WebRTC requires ICE: a side converted to DTLS gets it too.
+    if (flags.iceLite || toDtls || other.iceAgent || other.ice != null) {
       final ice = other.ice ??= Stun.newCredentials();
       session.add('a=ice-lite');
       final host = advertiseAddress.address;
@@ -550,6 +625,16 @@ final class MediaProxy {
     sender
       ..sdpIn = raw
       ..sdpOut = text;
+    other.sentProto =
+        out.media.where((m) => m.port != 0).map((m) => m.proto).firstOrNull;
+    // A leg terminates DTLS-SRTP when its side speaks it and its peer's
+    // doesn't; when both do, the anchor relays it untouched.
+    for (final (leg, peer) in [(sender, other), (other, sender)]) {
+      final mine = leg.proto;
+      final theirs = peer.proto;
+      leg.dtls =
+          mine != null && theirs != null && _isDtls(mine) && !_isDtls(theirs);
+    }
     return text;
   }
 
@@ -680,6 +765,25 @@ final class MediaProxy {
         ..rtcpLatched = true;
     } else if (!_learn(call, leg, side, dg, now)) {
       return _drop(leg);
+    } else if (leg.muxes(index)) {
+      // rtcp-mux: RTCP comes and goes on the RTP flow.
+      side
+        ..rtcpHost = side.rtpHost
+        ..rtcpPort = side.rtpPort;
+    }
+    if (leg.dtls && data.isNotEmpty && data[0] >= 20 && data[0] <= 63) {
+      // A DTLS record (RFC 7983): the anchor's handshake, never relayed.
+      if (rtcp) return _drop(leg);
+      final dtls = side.dtls ??= DtlsSrtpEndpoint(
+        dtlsIdentity,
+        (bytes) {
+          final h = side.rtpHost;
+          final p = side.rtpPort;
+          if (h != null && p != null) side.rtpOut.send(bytes, h, p);
+        },
+      );
+      unawaited(dtls.handleDtls(data));
+      return;
     }
     leg
       ..packetsIn += 1
@@ -707,14 +811,66 @@ final class MediaProxy {
         return _drop(leg);
       }
     }
+    if (!leg.dtls) {
+      return _deliver(leg, peer, index, out, data, isRtp, isRtcp, host, port);
+    }
+    // SRTP from a terminated DTLS leg: decrypted in order, then relayed.
+    final dtls = side.dtls;
+    if (dtls == null || !dtls.connected) return _drop(leg);
+    side.cryptoIn = side.cryptoIn.then((_) async {
+      final Uint8List plain;
+      try {
+        plain =
+            isRtcp ? await dtls.decryptRtcp(data) : await dtls.decryptRtp(data);
+      } on Object {
+        leg.decryptFailures++;
+        return _drop(leg);
+      }
+      _deliver(leg, peer, index, out, plain, isRtp, isRtcp, host, port);
+    });
+  }
+
+  /// Sends [data] (plain RTP or RTCP) on to [peer]'s media [index],
+  /// encrypting it when [peer] terminates DTLS-SRTP.
+  void _deliver(
+    _Leg leg,
+    _Leg peer,
+    int index,
+    _Side out,
+    Uint8List data,
+    bool isRtp,
+    bool isRtcp,
+    InternetAddress host,
+    int port,
+  ) {
     final bytes = isRtp ? out.egress(data) : data;
-    (isRtcp && !peer.muxes(index) ? out.rtcpOut : out.rtpOut)
-        .send(bytes, host, port);
+    final socket = isRtcp && !peer.muxes(index) ? out.rtcpOut : out.rtpOut;
+    if (!peer.dtls) {
+      socket.send(bytes, host, port);
+      return _counted(peer, bytes.length);
+    }
+    final dtls = out.dtls;
+    if (dtls == null || !dtls.connected) return _drop(leg);
+    out.cryptoOut = out.cryptoOut.then((_) async {
+      final Uint8List sealed;
+      try {
+        sealed = isRtcp
+            ? await dtls.encryptRtcp(bytes)
+            : await dtls.encryptRtp(bytes);
+      } on Object {
+        return _drop(leg);
+      }
+      out.rtpOut.send(sealed, host, port);
+      _counted(peer, sealed.length);
+    });
+  }
+
+  void _counted(_Leg peer, int length) {
     peer
       ..packetsOut += 1
-      ..bytesOut += bytes.length;
+      ..bytesOut += length;
     _relayed++;
-    _relayedBytes += bytes.length;
+    _relayedBytes += length;
   }
 
   /// How long a leg that does ICE keeps getting media without a check.
@@ -869,6 +1025,7 @@ final class MediaProxy {
 
   void _closeLeg(_Leg leg) {
     for (final s in leg.sides) {
+      s.dtls?.close();
       s.close();
       _usedPorts.remove(s.port);
     }
@@ -916,6 +1073,19 @@ final class _Leg {
   /// while it does (consent).
   bool iceAgent = false;
 
+  /// The protocol the anchor last sent toward it.
+  String? sentProto;
+
+  /// Its side's protocol: its own SDP's, else what it was sent.
+  String? get proto =>
+      sdp?.media.where((m) => m.port != 0).map((m) => m.proto).firstOrNull ??
+      sentProto;
+
+  /// The anchor terminates DTLS-SRTP toward it (and relays plain media
+  /// to its peer).
+  bool dtls = false;
+  int decryptFailures = 0;
+
   /// Whether its media [index] muxes RTCP on the RTP port (its SDP said
   /// `a=rtcp-mux`).
   bool muxes(int index) {
@@ -945,8 +1115,12 @@ final class _Leg {
       if (lastPacketAt case final t?)
         'lastPacketAt': t.toUtc().toIso8601String(),
       'peerRelearnRejections': peerRelearnRejections,
-      'srtp': srtp,
-      'dtls': false,
+      'srtp': srtp || dtls,
+      'dtls': dtls,
+      if (dtls) 'dtlsConnected': s?.dtls?.connected ?? false,
+      if (s?.dtls?.handshakeTime case final t?)
+        'dtlsHandshakeMs': t.inMilliseconds,
+      if (dtls) 'decryptFailures': decryptFailures,
       'ice': ice != null,
       if (ice != null) 'stunChecks': stunChecks,
       if (ice != null) 'stunRejected': stunRejected,
@@ -982,6 +1156,12 @@ final class _Side {
 
   /// The last valid ICE connectivity check on this media.
   DateTime? lastCheckAt;
+
+  /// The DTLS-SRTP association when its leg terminates DTLS, and the
+  /// chains that keep decryption and encryption in packet order.
+  DtlsSrtpEndpoint? dtls;
+  Future<void> cryptoIn = Future.value();
+  Future<void> cryptoOut = Future.value();
   String? lastRejected;
 
   // The RTP stream sent to the endpoint, for injected packets.
