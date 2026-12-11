@@ -30,7 +30,24 @@ class RTCRtpSender {
   /// false (no transport).
   SendRtpFn? sendHook;
 
+  final StreamController<Uint8List> _rtcpController =
+      StreamController<Uint8List>.broadcast();
+
   RTCRtpSender({this.track});
+
+  /// Inbound RTCP feedback about this sender's stream (receiver reports,
+  /// NACK, PLI, FIR, REMB, TWCC), routed by SSRC. The SSRC is learnt from
+  /// the first packet passed to [send].
+  Stream<Uint8List> get onRtcp => _rtcpController.stream;
+
+  /// Used by [RTCPeerConnection] to deliver routed RTCP feedback.
+  void deliverRtcp(Uint8List bytes) {
+    if (!_rtcpController.isClosed) _rtcpController.add(bytes);
+  }
+
+  void dispose() {
+    _rtcpController.close();
+  }
 
   Future<void> replaceTrack(MediaStreamTrack? newTrack) async {
     track = newTrack;
@@ -110,5 +127,6 @@ class RTCRtpTransceiver {
     _stopped = true;
     direction = RTCRtpTransceiverDirection.stopped;
     receiver.dispose();
+    sender.dispose();
   }
 }

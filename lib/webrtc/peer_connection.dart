@@ -54,6 +54,7 @@ import 'rtc_rtp_transceiver.dart';
 import 'rtc_session_description.dart';
 import 'rtc_stats.dart';
 import 'rtc_udp_transport.dart';
+import 'rtp_demux.dart';
 
 export 'media_stream.dart';
 export 'rtc_data_channel.dart';
@@ -116,6 +117,18 @@ class RTCIceServer {
   });
 }
 
+/// How inbound RTP/RTCP on a BUNDLEd connection is handed to transceivers.
+enum RTCRtpDemuxPolicy {
+  /// Route each packet to its own transceiver (mid extension, SSRC,
+  /// payload type). Unattributable RTP goes to
+  /// [RTCPeerConnection.onUnhandledRtp], or to every receiving transceiver
+  /// when that callback is not set.
+  route,
+
+  /// Legacy: every packet is delivered to every transceiver.
+  broadcast,
+}
+
 /// `RTCConfiguration` (subset).
 class RTCConfiguration {
   final List<RTCIceServer> iceServers;
@@ -132,6 +145,9 @@ class RTCConfiguration {
   /// `createAnswer`.
   final EcdsaCert? certificate;
 
+  /// Inbound packet routing; see [RTCRtpDemuxPolicy].
+  final RTCRtpDemuxPolicy rtpDemux;
+
   const RTCConfiguration({
     this.iceServers = const [],
     this.iceTransportPolicy = RTCIceTransportPolicy.all,
@@ -139,6 +155,7 @@ class RTCConfiguration {
     this.defaultVideoCodecs = const [],
     this.defaultAudioCodecs = const [],
     this.certificate,
+    this.rtpDemux = RTCRtpDemuxPolicy.route,
   });
 }
 
@@ -237,6 +254,13 @@ class RTCPeerConnection {
   /// Fired when the remote peer creates a data channel via
   /// [createDataChannel]. Only relevant once SCTP is wired up.
   void Function(RTCDataChannel channel)? onDataChannel;
+
+  /// Fired with inbound RTP that can't be attributed to a transceiver
+  /// (see [RTCRtpDemuxPolicy.route]). When null, such packets are
+  /// delivered to every receiving transceiver.
+  void Function(Uint8List rtp)? onUnhandledRtp;
+
+  final RtpDemuxer _demux = RtpDemuxer();
 
   RTCPeerConnection([RTCConfiguration? configuration])
       : _config = configuration ?? const RTCConfiguration();
@@ -483,6 +507,7 @@ class RTCPeerConnection {
         return;
     }
     _localDescription = description;
+    _reconfigureDemux();
     _bumpIceGatheringStarted();
   }
 
@@ -532,6 +557,7 @@ class RTCPeerConnection {
         return;
     }
     _remoteDescription = description;
+    _reconfigureDemux();
     _fireTrackEventsForRemote(description);
   }
 
@@ -915,7 +941,10 @@ class RTCPeerConnection {
     // Install the per-sender hook so RTCRtpSender.send actually flows.
     final p = _activePeer!;
     for (final t in _transceivers) {
-      t.sender.sendHook = (Uint8List rtp) => _transport!.sendRtp(p, rtp);
+      t.sender.sendHook = (Uint8List rtp) {
+        _demux.noteSentRtp(t, rtp);
+        return _transport!.sendRtp(p, rtp);
+      };
     }
     _setIceConnectionState(RTCIceConnectionState.connected);
     _setConnectionState(RTCPeerConnectionState.connected);
@@ -925,18 +954,83 @@ class RTCPeerConnection {
   }
 
   void _onTransportRtp(RtcPeerTransport peer, Uint8List rtp) {
-    // Without per-SSRC routing yet, broadcast to every receiver — they
-    // can filter by header inspection. Most apps with a single transceiver
-    // will see the right packet.
-    for (final t in _transceivers) {
+    if (_config.rtpDemux == RTCRtpDemuxPolicy.broadcast) {
+      for (final t in _transceivers) {
+        t.receiver.deliverRtp(rtp);
+      }
+      return;
+    }
+    final target = _demux.routeRtp(rtp);
+    if (target != null) {
+      target.receiver.deliverRtp(rtp);
+      return;
+    }
+    final unhandled = onUnhandledRtp;
+    if (unhandled != null) {
+      unhandled(rtp);
+      return;
+    }
+    // Before negotiation (or with every section rejected) there is nothing
+    // to route against: keep the legacy delivery.
+    final fallback =
+        _demux.receiving.isNotEmpty ? _demux.receiving : _transceivers;
+    for (final t in fallback) {
       t.receiver.deliverRtp(rtp);
     }
   }
 
   void _onTransportRtcp(RtcPeerTransport peer, Uint8List rtcp) {
-    for (final t in _transceivers) {
-      t.receiver.deliverRtcp(rtcp);
+    if (_config.rtpDemux == RTCRtpDemuxPolicy.broadcast) {
+      for (final t in _transceivers) {
+        t.receiver.deliverRtcp(rtcp);
+      }
+      return;
     }
+    final routes = _demux.routeRtcp(rtcp);
+    var routedParts = 0;
+    for (final parts in routes.toReceiver.values) {
+      routedParts += parts.length;
+    }
+    for (final parts in routes.toSender.values) {
+      routedParts += parts.length;
+    }
+
+    for (final e in routes.toSender.entries) {
+      e.key.sender.deliverRtcp(_concat(e.value));
+    }
+    // Receivers also see feedback for their own transceiver's sender, as
+    // they did before routing existed.
+    final targets = {...routes.toReceiver.keys, ...routes.toSender.keys};
+    for (final t in targets) {
+      final parts = [...?routes.toReceiver[t], ...?routes.toSender[t]];
+      final everything = routes.unrouted.isEmpty && parts.length == routedParts;
+      t.receiver.deliverRtcp(everything ? rtcp : _concat(parts));
+    }
+    if (routes.unrouted.isNotEmpty) {
+      final rest = _concat(routes.unrouted);
+      for (final t in _transceivers) {
+        t.receiver.deliverRtcp(rest);
+      }
+    }
+  }
+
+  void _reconfigureDemux() {
+    final local = _localDescription;
+    final remote = _remoteDescription;
+    _demux.configure(
+      transceivers: _transceivers,
+      local: local == null ? null : parseSdp(local.sdp),
+      remote: remote == null ? null : parseSdp(remote.sdp),
+    );
+  }
+
+  static Uint8List _concat(List<Uint8List> parts) {
+    if (parts.length == 1) return parts.single;
+    final b = BytesBuilder(copy: false);
+    for (final p in parts) {
+      b.add(p);
+    }
+    return b.toBytes();
   }
 
   bool _negotiationScheduled = false;

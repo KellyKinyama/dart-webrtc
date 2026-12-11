@@ -1,3 +1,33 @@
+## 1.1.0
+
+- Inbound RTP/RTCP routing per transceiver (W2):
+  - New `RtpDemuxer` (`lib/webrtc/rtp_demux.dart`): RTP is routed by the
+    `sdes:mid` header extension (one- and two-byte forms), learnt SSRC,
+    `a=ssrc` / `a=ssrc-group`, then a payload type unique to one section.
+    Rejected (port 0) and non-receiving sections never get packets.
+  - RTCP compound packets are split; SR/SDES/BYE go to the receiver of the
+    remote SSRC, feedback (RR/SR report blocks, NACK, PLI, FIR, REMB, TWCC)
+    to the sender owning the media SSRC via the new `RTCRtpSender.onRtcp`
+    (sender SSRCs are learnt from `RTCRtpSender.send`). Receivers still get
+    their own transceiver's feedback, and unroutable RTCP goes to every
+    receiver, as before.
+  - `RTCPeerConnection.onUnhandledRtp` for RTP that can't be attributed;
+    when unset, such packets go to every receiving transceiver.
+  - `RTCConfiguration.rtpDemux: RTCRtpDemuxPolicy.broadcast` restores the
+    old deliver-everything-everywhere behaviour.
+  - Fixes duplicate delivery when one m-section is rejected (e.g. a WHIP
+    offer with audio + video answered with VP8 only).
+- SDP codecs (W3 in dart-galene's `docs/dart-webrtc-changes.md`):
+  - New `OpusCodec`, `G722Codec`, `Av1Codec`; `RtxCodec` is now exported from
+    `webrtc.dart`.
+  - `SdpCodec.withPayloadType` — answers reuse the offer's payload type for
+    every codec, including third-party `SdpCodec` subclasses (previously
+    those kept their own payload type and advertised the wrong one).
+  - `SdpCodec.matchesFmtp` — fmtp-aware matching for H.264
+    (packetization-mode + profile), VP9 (`profile-id`) and AV1 (`profile`).
+  - Answers also require the rtpmap channel count to match.
+  - New top-level `parseFmtp` helper.
+
 ## 1.0.1
 
 - Add `.pubignore` to exclude large binary samples, test vectors, certs, and example apps from the published package.
