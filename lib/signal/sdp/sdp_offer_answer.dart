@@ -346,33 +346,26 @@ class SdpAnswerBuilder {
         final rate = r['rate'] is int
             ? r['rate'] as int
             : int.tryParse('${r['rate']}') ?? 0;
-        if (codec == cand.name.toUpperCase() && rate == cand.clockRate) {
-          // Reuse the offer's PT so PT mappings stay aligned.
-          return _withPayloadType(cand, pt);
+        if (codec != cand.name.toUpperCase() || rate != cand.clockRate) {
+          continue;
         }
+        // An absent channel count means 1 (RFC 4566 §6).
+        final offeredChannels = int.tryParse('${r['encoding'] ?? 1}') ?? 1;
+        if (offeredChannels != (cand.channels ?? 1)) continue;
+        if (!cand.matchesFmtp(_fmtpFor(om, pt))) continue;
+        // Reuse the offer's PT so PT mappings stay aligned.
+        return cand.withPayloadType(pt);
       }
     }
     return null;
   }
 
-  SdpCodec _withPayloadType(SdpCodec cand, int pt) {
-    if (cand is Vp8Codec) return Vp8Codec(payloadType: pt);
-    if (cand is H264Codec) {
-      return H264Codec(
-        payloadType: pt,
-        profileLevelId: cand.profileLevelId,
-        packetizationMode: cand.packetizationMode,
-      );
+  static String? _fmtpFor(Map<String, dynamic> om, int pt) {
+    final fmtps = (om['fmtp'] as List?)?.cast<Map>() ?? const [];
+    for (final f in fmtps) {
+      if (f['payload'] == pt) return f['config']?.toString();
     }
-    if (cand is Vp9Codec) {
-      return Vp9Codec(payloadType: pt, profileId: cand.profileId);
-    }
-    if (cand is PcmaCodec) return PcmaCodec(payloadType: pt);
-    if (cand is PcmuCodec) return PcmuCodec(payloadType: pt);
-    if (cand is TelephoneEventCodec) {
-      return TelephoneEventCodec(payloadType: pt, clockRate: cand.clockRate);
-    }
-    return cand;
+    return null;
   }
 
   /// Find the RTX payload type whose `apt=<primaryPt>` matches [primaryPt],

@@ -23,6 +23,10 @@ export 'package:pure_dart_webrtc/signal/sdp_v2.dart'
         Vp8Codec,
         Vp9Codec,
         H264Codec,
+        Av1Codec,
+        OpusCodec,
+        G722Codec,
         PcmaCodec,
         PcmuCodec,
+        RtxCodec,
         TelephoneEventCodec;

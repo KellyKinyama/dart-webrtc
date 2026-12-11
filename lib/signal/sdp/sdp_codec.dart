@@ -38,6 +38,19 @@ abstract class SdpCodec {
   /// Zero or more `rtcp-fb` parameter strings (everything after `<pt>`).
   List<String> get rtcpFeedback => const [];
 
+  /// A copy of this codec advertised under [payloadType] (used when an
+  /// answer must reuse the offerer's payload type). Built-in codecs return
+  /// their own type; other subclasses get a delegating wrapper, so they are
+  /// re-mapped correctly without overriding this.
+  SdpCodec withPayloadType(int payloadType) =>
+      payloadType == this.payloadType ? this : _RemappedCodec(this, payloadType);
+
+  /// Whether an offered `a=fmtp` value describes a bitstream this codec can
+  /// handle. Name, clock rate and channel count are checked separately.
+  /// The default accepts any fmtp; codecs whose fmtp changes the bitstream
+  /// (H.264 profile / packetization-mode, VP9 profile-id) override this.
+  bool matchesFmtp(String? offeredFmtp) => true;
+
   /// Append this codec's lines to a media map. Returns the payload type for
   /// chaining. The map must use the `sdp_transform` shape.
   int applyTo(Map<String, dynamic> media) {
@@ -77,11 +90,54 @@ abstract class SdpCodec {
   }
 }
 
+/// Parses an fmtp value (`a=1;b=2`) into a lower-cased key → value map.
+Map<String, String> parseFmtp(String? fmtp) {
+  final out = <String, String>{};
+  if (fmtp == null) return out;
+  for (final part in fmtp.split(';')) {
+    final kv = part.trim();
+    if (kv.isEmpty) continue;
+    final eq = kv.indexOf('=');
+    if (eq < 0) {
+      out[kv.toLowerCase()] = '';
+    } else {
+      out[kv.substring(0, eq).trim().toLowerCase()] =
+          kv.substring(eq + 1).trim();
+    }
+  }
+  return out;
+}
+
+class _RemappedCodec extends SdpCodec {
+  final SdpCodec _inner;
+  @override
+  final int payloadType;
+
+  _RemappedCodec(SdpCodec inner, this.payloadType)
+      : _inner = inner is _RemappedCodec ? inner._inner : inner;
+
+  @override
+  String get name => _inner.name;
+  @override
+  int get clockRate => _inner.clockRate;
+  @override
+  int? get channels => _inner.channels;
+  @override
+  String? get fmtpValue => _inner.fmtpValue;
+  @override
+  List<String> get rtcpFeedback => _inner.rtcpFeedback;
+  @override
+  bool matchesFmtp(String? offeredFmtp) => _inner.matchesFmtp(offeredFmtp);
+}
+
 /// VP8 (`VP8/90000`). PT 96 is the WebRTC default.
 class Vp8Codec extends SdpCodec {
   @override
   final int payloadType;
   Vp8Codec({this.payloadType = 96});
+  @override
+  Vp8Codec withPayloadType(int payloadType) =>
+      Vp8Codec(payloadType: payloadType);
   @override
   String get name => 'VP8';
   @override
@@ -126,6 +182,26 @@ class H264Codec extends SdpCodec {
   @override
   int get clockRate => 90000;
   @override
+  H264Codec withPayloadType(int payloadType) => H264Codec(
+        payloadType: payloadType,
+        profileLevelId: profileLevelId,
+        packetizationMode: packetizationMode,
+      );
+
+  /// RFC 6184 §8.1: packetization-mode must be equal; profile_idc and
+  /// profile_iop (first 4 hex digits of profile-level-id) must be equal.
+  /// The level may differ (`level-asymmetry-allowed`).
+  @override
+  bool matchesFmtp(String? offeredFmtp) {
+    final p = parseFmtp(offeredFmtp);
+    final mode = int.tryParse(p['packetization-mode'] ?? '0') ?? 0;
+    if (mode != packetizationMode) return false;
+    final plid = (p['profile-level-id'] ?? '420010').toLowerCase();
+    if (plid.length != 6) return false;
+    return plid.substring(0, 4) == profileLevelId.toLowerCase().substring(0, 4);
+  }
+
+  @override
   String? get fmtpValue =>
       'level-asymmetry-allowed=1;packetization-mode=$packetizationMode;'
       'profile-level-id=$profileLevelId';
@@ -149,6 +225,15 @@ class Vp9Codec extends SdpCodec {
 
   Vp9Codec({this.payloadType = 98, this.profileId = 0});
   @override
+  Vp9Codec withPayloadType(int payloadType) =>
+      Vp9Codec(payloadType: payloadType, profileId: profileId);
+
+  /// Absent `profile-id` means profile 0 (draft-ietf-payload-vp9 §6).
+  @override
+  bool matchesFmtp(String? offeredFmtp) =>
+      (int.tryParse(parseFmtp(offeredFmtp)['profile-id'] ?? '0') ?? 0) ==
+      profileId;
+  @override
   String get name => 'VP9';
   @override
   int get clockRate => 90000;
@@ -170,6 +255,9 @@ class PcmaCodec extends SdpCodec {
   final int payloadType;
   PcmaCodec({this.payloadType = 8});
   @override
+  PcmaCodec withPayloadType(int payloadType) =>
+      PcmaCodec(payloadType: payloadType);
+  @override
   String get name => 'PCMA';
   @override
   int get clockRate => 8000;
@@ -182,6 +270,9 @@ class PcmuCodec extends SdpCodec {
   @override
   final int payloadType;
   PcmuCodec({this.payloadType = 0});
+  @override
+  PcmuCodec withPayloadType(int payloadType) =>
+      PcmuCodec(payloadType: payloadType);
   @override
   String get name => 'PCMU';
   @override
@@ -197,6 +288,9 @@ class TelephoneEventCodec extends SdpCodec {
   @override
   final int clockRate;
   TelephoneEventCodec({this.payloadType = 101, this.clockRate = 8000});
+  @override
+  TelephoneEventCodec withPayloadType(int payloadType) =>
+      TelephoneEventCodec(payloadType: payloadType, clockRate: clockRate);
   @override
   String get name => 'telephone-event';
   @override
@@ -228,7 +322,113 @@ class RtxCodec extends SdpCodec {
   String get name => 'rtx';
 
   @override
+  RtxCodec withPayloadType(int payloadType) =>
+      RtxCodec(payloadType: payloadType, apt: apt, clockRate: clockRate);
+
+  @override
   String? get fmtpValue => 'apt=$apt';
+}
+
+/// Opus (`opus/48000/2`, RFC 7587). PT 111 is the browser default.
+///
+/// The rtpmap always advertises 2 channels as RFC 7587 requires; [stereo]
+/// only controls the `stereo` / `sprop-stereo` fmtp hints.
+class OpusCodec extends SdpCodec {
+  @override
+  final int payloadType;
+
+  /// Ask for / announce stereo (`stereo=1;sprop-stereo=1`).
+  final bool stereo;
+
+  /// In-band FEC (`useinbandfec=1`). Browsers enable it by default.
+  final bool useInbandFec;
+
+  /// Minimum packet time in ms (`minptime`).
+  final int minPtime;
+
+  OpusCodec({
+    this.payloadType = 111,
+    this.stereo = false,
+    this.useInbandFec = true,
+    this.minPtime = 10,
+  });
+
+  @override
+  OpusCodec withPayloadType(int payloadType) => OpusCodec(
+        payloadType: payloadType,
+        stereo: stereo,
+        useInbandFec: useInbandFec,
+        minPtime: minPtime,
+      );
+
+  @override
+  String get name => 'opus';
+  @override
+  int get clockRate => 48000;
+  @override
+  int? get channels => 2;
+  @override
+  String? get fmtpValue => [
+        'minptime=$minPtime',
+        if (useInbandFec) 'useinbandfec=1',
+        if (stereo) 'stereo=1',
+        if (stereo) 'sprop-stereo=1',
+      ].join(';');
+  @override
+  List<String> get rtcpFeedback => const ['transport-cc'];
+}
+
+/// G.722 (`G722/8000`). Static payload type 9.
+///
+/// The RTP clock is 8000 Hz even though the audio is sampled at 16 kHz
+/// (RFC 3551 §4.5.2 historical quirk).
+class G722Codec extends SdpCodec {
+  @override
+  final int payloadType;
+  G722Codec({this.payloadType = 9});
+  @override
+  G722Codec withPayloadType(int payloadType) =>
+      G722Codec(payloadType: payloadType);
+  @override
+  String get name => 'G722';
+  @override
+  int get clockRate => 8000;
+  @override
+  int? get channels => 1;
+}
+
+/// AV1 (`AV1/90000`). PT 45 is Chrome's usual choice.
+class Av1Codec extends SdpCodec {
+  @override
+  final int payloadType;
+
+  /// AV1 `profile` fmtp (0 = Main). Absent means 0.
+  final int profile;
+
+  Av1Codec({this.payloadType = 45, this.profile = 0});
+
+  @override
+  Av1Codec withPayloadType(int payloadType) =>
+      Av1Codec(payloadType: payloadType, profile: profile);
+
+  @override
+  bool matchesFmtp(String? offeredFmtp) =>
+      (int.tryParse(parseFmtp(offeredFmtp)['profile'] ?? '0') ?? 0) == profile;
+
+  @override
+  String get name => 'AV1';
+  @override
+  int get clockRate => 90000;
+  @override
+  String? get fmtpValue => profile == 0 ? null : 'profile=$profile';
+  @override
+  List<String> get rtcpFeedback => const [
+        'goog-remb',
+        'transport-cc',
+        'ccm fir',
+        'nack',
+        'nack pli',
+      ];
 }
 
 /// Single `a=extmap:<id> <uri>` declaration.
