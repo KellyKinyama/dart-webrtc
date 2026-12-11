@@ -1,5 +1,14 @@
 ## 1.1.0
 
+- TURN server (W14), `package:pure_dart_webrtc/turn.dart`: `TurnServer`
+  (RFC 8656 over UDP) with Allocate / Refresh / CreatePermission /
+  ChannelBind, Send / Data indications and ChannelData; long-term
+  credentials with server nonces (401 / 438), signed responses, lifetime
+  clamping, permission (300 s), channel (600 s) and allocation expiry.
+  `turnRestPassword` / `turnRestPasswordLookup` implement TURN REST
+  (Galène's `"credentialType": "hmac-sha1"`). Its own STUN/TURN codec
+  (`StunPacket`, `StunAttr`, `turnLongTermKey`, ChannelData helpers)
+  leaves the ICE STUN path untouched.
 - Shared UDP port (W12): `RtcUdpMux.bind(address, port)` owns one socket
   for many connections; `RTCPeerConnection.bindMux(mux)` attaches a
   connection to it. Binding requests are routed by the local ICE ufrag and
