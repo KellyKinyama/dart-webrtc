@@ -1,5 +1,12 @@
 ## 1.1.0
 
+- Shared UDP port (W12): `RtcUdpMux.bind(address, port)` owns one socket
+  for many connections; `RTCPeerConnection.bindMux(mux)` attaches a
+  connection to it. Binding requests are routed by the local ICE ufrag and
+  must pass MESSAGE-INTEGRITY before the sender's address is pinned; STUN
+  responses reach the transport that sent the query; ICE restarts
+  re-register the new ufrag; closing a connection leaves the mux open.
+  `RtcUdpTransport.localUfrag` is new.
 - Per-SSRC stats (W15): `getStats()` now also reports `inbound-rtp-<ssrc>`
   (packets, payload bytes, RFC 3550 loss with sequence wrap and late
   packets, interarrival jitter in seconds, mid, rid), `outbound-rtp-<ssrc>`

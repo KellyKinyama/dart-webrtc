@@ -770,6 +770,39 @@ class RTCPeerConnection {
       stunPassword: stunPassword ?? _pwd,
     );
     _customStunPassword = stunPassword != null;
+    return _attachTransport(transport,
+        announceAddress: announceAddress,
+        announceAddresses: announceAddresses);
+  }
+
+  /// Like [bind], but share [mux]'s socket (one media port for many
+  /// connections); inbound traffic is routed here by this connection's ICE
+  /// ufrag. Closing this connection leaves the mux open.
+  Future<RtcUdpTransport> bindMux(
+    RtcUdpMux mux, {
+    InternetAddress? announceAddress,
+    List<InternetAddress>? announceAddresses,
+  }) async {
+    _checkNotClosed();
+    if (_transport != null) {
+      throw StateError('RTCPeerConnection is already bound.');
+    }
+    final transport = mux.createTransport(
+      localUfrag: _ufrag,
+      certificate: certificate,
+      stunPassword: _pwd,
+    );
+    _customStunPassword = false;
+    return _attachTransport(transport,
+        announceAddress: announceAddress,
+        announceAddresses: announceAddresses);
+  }
+
+  Future<RtcUdpTransport> _attachTransport(
+    RtcUdpTransport transport, {
+    InternetAddress? announceAddress,
+    List<InternetAddress>? announceAddresses,
+  }) async {
     // One RTCPeerConnection = one remote ICE agent, so a nominated new
     // path always belongs to the existing DTLS association.
     transport.migrateOnNomination = true;
@@ -1278,11 +1311,14 @@ class RTCPeerConnection {
     _lastRemoteUfrag = u;
   }
 
-  /// Keep the transport's STUN password equal to the applied local ICE
-  /// password (unless the caller pinned one in [bind]).
+  /// Keep the transport's STUN password (and, for a mux, its routing ufrag)
+  /// equal to the applied local ICE credentials, unless [bind] pinned a
+  /// password.
   void _syncStunPassword() {
     final t = _transport;
-    if (t != null && !_customStunPassword) t.stunPassword = _pwd;
+    if (t == null) return;
+    if (!_customStunPassword) t.stunPassword = _pwd;
+    if (t.localUfrag != null) t.localUfrag = _ufrag;
   }
 
   /// Wire [t]'s RTP/RTCP hooks to the secured peer. Called when DTLS

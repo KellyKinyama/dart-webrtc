@@ -131,6 +131,113 @@ class RtcPeerTransport {
   }
 }
 
+/// One UDP socket shared by many [RtcUdpTransport]s (one per
+/// `RTCPeerConnection`), like pion's ICE UDP mux: a single,
+/// firewall-friendly media port.
+///
+/// Inbound STUN binding requests are routed by the local part of their
+/// USERNAME (`<local ufrag>:<remote ufrag>`) and, once their
+/// MESSAGE-INTEGRITY checks out, the sender's address is pinned to that
+/// transport for its DTLS / SRTP / RTCP. STUN responses go to the transport
+/// whose query they answer.
+class RtcUdpMux {
+  final RawDatagramSocket _socket;
+  StreamSubscription<RawSocketEvent>? _sub;
+  final Set<RtcUdpTransport> _transports = {};
+  final Map<String, RtcUdpTransport> _byUfrag = {};
+  final Map<_PeerKey, RtcUdpTransport> _byAddr = {};
+  bool _closed = false;
+
+  RtcUdpMux._(this._socket);
+
+  static Future<RtcUdpMux> bind(InternetAddress address, int port) async {
+    final mux = RtcUdpMux._(await RawDatagramSocket.bind(address, port));
+    mux._sub = mux._socket.listen(mux._onEvent);
+    return mux;
+  }
+
+  InternetAddress get address => _socket.address;
+  int get port => _socket.port;
+
+  /// A transport sending and receiving through this mux's socket.
+  RtcUdpTransport createTransport({
+    required String localUfrag,
+    required EcdsaCert certificate,
+    required String stunPassword,
+    ProtectionProfile protectionProfile = ProtectionProfile.aes_128_gcm,
+  }) {
+    if (_closed) throw StateError('RtcUdpMux is closed.');
+    final t = RtcUdpTransport._(
+        _socket, certificate, stunPassword, protectionProfile,
+        mux: this);
+    t._evictionTimer =
+        Timer.periodic(const Duration(seconds: 5), (_) => t._evictStalePeers());
+    _transports.add(t);
+    t.localUfrag = localUfrag;
+    return t;
+  }
+
+  /// The transport the remote [address]:[port] is pinned to, if any.
+  RtcUdpTransport? transportFor(InternetAddress address, int port) =>
+      _byAddr[_PeerKey(address.address, port)];
+
+  void _rename(RtcUdpTransport t, String? old, String? now) {
+    if (old != null && identical(_byUfrag[old], t)) _byUfrag.remove(old);
+    if (now != null) _byUfrag[now] = t;
+  }
+
+  void _unregister(RtcUdpTransport t) {
+    _transports.remove(t);
+    _byUfrag.removeWhere((_, v) => identical(v, t));
+    _byAddr.removeWhere((_, v) => identical(v, t));
+  }
+
+  /// Close every transport and the socket.
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    for (final t in [..._transports]) {
+      await t.close();
+    }
+    await _sub?.cancel();
+    _socket.close();
+  }
+
+  void _onEvent(RawSocketEvent event) {
+    if (event != RawSocketEvent.read) return;
+    final dg = _socket.receive();
+    if (dg == null) return;
+    final key = _PeerKey(dg.address.address, dg.port);
+    final data = dg.data;
+
+    if (stun.StunMessage.isStunMessage(data)) {
+      final stun.StunMessage msg;
+      try {
+        msg = stun.StunMessage.decode(Uint8List.fromList(data));
+      } catch (_) {
+        return;
+      }
+      if (msg.messageType.method == stun.StunMessageMethod.binding &&
+          msg.messageType.messageClass == stun.StunMessageClass.request) {
+        final user = msg.attributes[stun.StunAttributeType.username];
+        if (user == null) return;
+        final local = String.fromCharCodes(user.value).split(':').first;
+        final t = _byUfrag[local];
+        if (t == null) return;
+        if (!msg.validateAsResponse(passwordForIntegrity: t.stunPassword)) {
+          return;
+        }
+        _byAddr[key] = t;
+        t._handleDatagram(dg);
+        return;
+      }
+      for (final t in _transports) {
+        if (t._tryCompleteStunQuery(Uint8List.fromList(data))) return;
+      }
+    }
+    _byAddr[key]?._handleDatagram(dg);
+  }
+}
 /// Single-socket UDP transport for a WebRTC server endpoint.
 class RtcUdpTransport {
   final RawDatagramSocket _socket;
@@ -223,8 +330,23 @@ class RtcUdpTransport {
     this._socket,
     this._certificate,
     this.stunPassword,
-    this._protectionProfile,
-  );
+    this._protectionProfile, {
+    RtcUdpMux? mux,
+  }) : _mux = mux;
+
+  /// Set when this transport shares an [RtcUdpMux] socket.
+  final RtcUdpMux? _mux;
+  String? _localUfrag;
+
+  /// Local ICE ufrag; a mux routes binding requests by it. Updated by
+  /// `RTCPeerConnection` on ICE restart.
+  String? get localUfrag => _localUfrag;
+  set localUfrag(String? value) {
+    final old = _localUfrag;
+    if (old == value) return;
+    _localUfrag = value;
+    _mux?._rename(this, old, value);
+  }
 
   /// Bind a UDP socket on [address]:[port] and start dispatching packets.
   static Future<RtcUdpTransport> bind(
@@ -375,7 +497,12 @@ class RtcUdpTransport {
       p.disposeSrtp();
     }
     _peers.clear();
-    _socket.close();
+    final mux = _mux;
+    if (mux == null) {
+      _socket.close();
+    } else {
+      mux._unregister(this);
+    }
   }
 
   void _evictStalePeers() {
@@ -415,6 +542,13 @@ class RtcUdpTransport {
     if (event != RawSocketEvent.read) return;
     final dg = _socket.receive();
     if (dg == null) return;
+    _handleDatagram(dg);
+  }
+
+  /// Process one inbound datagram (from the own socket or, for a
+  /// mux-backed transport, from [RtcUdpMux]).
+  void _handleDatagram(Datagram dg) {
+    if (_closed) return;
     final data = Uint8List.fromList(dg.data);
     final key = _PeerKey(dg.address.address, dg.port);
 
