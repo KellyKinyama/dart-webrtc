@@ -55,6 +55,7 @@ import 'rtc_session_description.dart';
 import 'rtc_stats.dart';
 import 'rtc_udp_transport.dart';
 import 'rtp_demux.dart';
+import 'rtp_stats.dart';
 
 export 'media_stream.dart';
 export 'rtc_data_channel.dart';
@@ -281,6 +282,12 @@ class RTCPeerConnection {
   void Function(Uint8List rtp)? onUnhandledRtp;
 
   final RtpDemuxer _demux = RtpDemuxer();
+  final RtpStatsCollector _stats = RtpStatsCollector();
+
+  /// RTP clock rate of [t]'s first codec (the one offers / answers prefer).
+  static int _clockRate(RTCRtpTransceiver t) => t.codecs.isNotEmpty
+      ? t.codecs.first.clockRate
+      : (t.kind == MediaKind.video ? 90000 : 48000);
 
   RTCPeerConnection([RTCConfiguration? configuration])
       : _config = configuration ?? const RTCConfiguration();
@@ -943,6 +950,9 @@ class RTCPeerConnection {
         },
       );
     }
+    for (final s in _stats.snapshot()) {
+      stats[s.id] = s;
+    }
     return RTCStatsReport(stats);
   }
 
@@ -1174,6 +1184,11 @@ class RTCPeerConnection {
     }
     final target = _demux.routeRtp(rtp);
     if (target != null) {
+      _stats.onRtpReceived(rtp,
+          kind: target.kind.name,
+          clockRate: _clockRate(target),
+          mid: target.mid,
+          rid: _demux.lastRid);
       target.receiver.deliverRtp(rtp);
       final rid = _demux.lastRid;
       if (rid != null && target.receiver.rids.contains(rid)) {
@@ -1196,6 +1211,7 @@ class RTCPeerConnection {
   }
 
   void _onTransportRtcp(RtcPeerTransport peer, Uint8List rtcp) {
+    _stats.onRtcpReceived(rtcp);
     if (_config.rtpDemux == RTCRtpDemuxPolicy.broadcast) {
       for (final t in _transceivers) {
         t.receiver.deliverRtcp(rtcp);
@@ -1275,15 +1291,23 @@ class RTCPeerConnection {
   void _installHooks(RTCRtpTransceiver t) {
     final p = _activePeer;
     if (p == null) return;
-    t.sender.sendHook = (Uint8List rtp) {
+    t.sender.sendHook = (Uint8List rtp) async {
       final tr = _transport;
-      if (tr == null) return Future.value(false);
+      if (tr == null) return false;
       _demux.noteSentRtp(t, rtp);
-      return tr.sendRtp(p, rtp);
+      final sent = await tr.sendRtp(p, rtp);
+      if (sent) {
+        _stats.onRtpSent(rtp,
+            kind: t.kind.name, clockRate: _clockRate(t), mid: t.mid);
+      }
+      return sent;
     };
-    Future<bool> rtcp(Uint8List b) {
+    Future<bool> rtcp(Uint8List b) async {
       final tr = _transport;
-      return tr == null ? Future.value(false) : tr.sendRtcp(p, b);
+      if (tr == null) return false;
+      final sent = await tr.sendRtcp(p, b);
+      if (sent) _stats.onRtcpSent(b);
+      return sent;
     }
 
     t.sender.rtcpHook = rtcp;

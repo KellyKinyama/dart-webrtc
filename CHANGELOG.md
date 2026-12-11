@@ -1,5 +1,12 @@
 ## 1.1.0
 
+- Per-SSRC stats (W15): `getStats()` now also reports `inbound-rtp-<ssrc>`
+  (packets, payload bytes, RFC 3550 loss with sequence wrap and late
+  packets, interarrival jitter in seconds, mid, rid), `outbound-rtp-<ssrc>`
+  (packets / bytes actually sent) and `remote-inbound-rtp-<ssrc>` from
+  receiver reports (fraction lost, packets lost, jitter, round-trip time
+  from LSR/DLSR against the SRs we sent). Collected by the new
+  `RtpStatsCollector` (`lib/webrtc/rtp_stats.dart`).
 - Pure-Dart RTP payload formats (W13), `package:pure_dart_webrtc/rtp_codecs.dart`
   (no FFI): VP8 `Vp8Descriptor` / `vp8IsKeyframe` / `Vp8Depacketizer` and
   `packetizeVp8Frame(pictureId:)`; VP9 `Vp9Descriptor` (flexible and
