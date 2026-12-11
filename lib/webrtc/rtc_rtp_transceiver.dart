@@ -181,6 +181,10 @@ class RTCRtpTransceiver {
   /// [setCodecPreferences] list if set, otherwise the construction list.
   List<SdpCodec> get codecs => _preferences ?? _defaultCodecs;
 
+  /// RTP header extensions agreed for this section (URI → id). Set by
+  /// `RTCPeerConnection` when an answer is applied; empty before that.
+  Map<String, int> negotiatedExtensions = const {};
+
   final List<SdpCodec> _defaultCodecs;
   List<SdpCodec>? _preferences;
 

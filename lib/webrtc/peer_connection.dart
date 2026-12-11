@@ -148,6 +148,13 @@ class RTCConfiguration {
   /// Inbound packet routing; see [RTCRtpDemuxPolicy].
   final RTCRtpDemuxPolicy rtpDemux;
 
+  /// RTP header extensions offered on audio / video sections and accepted
+  /// in answers (offer ids are kept). Null means the default set: mid,
+  /// abs-send-time, transport-cc with ids 1-3. Ids must be consistent
+  /// across kinds for BUNDLE.
+  final List<SdpRtpExtension>? audioHeaderExtensions;
+  final List<SdpRtpExtension>? videoHeaderExtensions;
+
   const RTCConfiguration({
     this.iceServers = const [],
     this.iceTransportPolicy = RTCIceTransportPolicy.all,
@@ -156,6 +163,8 @@ class RTCConfiguration {
     this.defaultAudioCodecs = const [],
     this.certificate,
     this.rtpDemux = RTCRtpDemuxPolicy.route,
+    this.audioHeaderExtensions,
+    this.videoHeaderExtensions,
   });
 }
 
@@ -407,11 +416,7 @@ class RTCPeerConnection {
       identity: _identity,
       streamId: _streamId,
       candidates: _hostCandidates(),
-      extensions: const [
-        SdpRtpExtension(id: 1, uri: SdpRtpExtension.midUri),
-        SdpRtpExtension(id: 2, uri: SdpRtpExtension.absSendTimeUri),
-        SdpRtpExtension(id: 3, uri: SdpRtpExtension.transportCcUri),
-      ],
+      extensions: _defaultExtensions,
     );
     for (var i = 0; i < _transceivers.length; i++) {
       final t = _transceivers[i];
@@ -423,13 +428,51 @@ class RTCPeerConnection {
               : null;
       if (t.kind == MediaKind.video) {
         builder.addVideo(
-            mid: t.mid!, codecs: t.codecs, direction: dir, sender: sender);
+            mid: t.mid!,
+            codecs: t.codecs,
+            direction: dir,
+            sender: sender,
+            extensions: _extensionsFor(MediaKind.video));
       } else {
         builder.addAudio(
-            mid: t.mid!, codecs: t.codecs, direction: dir, sender: sender);
+            mid: t.mid!,
+            codecs: t.codecs,
+            direction: dir,
+            sender: sender,
+            extensions: _extensionsFor(MediaKind.audio));
       }
     }
     return RTCSessionDescription(RTCSdpType.offer, builder.toSdp());
+  }
+
+  static const List<SdpRtpExtension> _defaultExtensions = [
+    SdpRtpExtension(id: 1, uri: SdpRtpExtension.midUri),
+    SdpRtpExtension(id: 2, uri: SdpRtpExtension.absSendTimeUri),
+    SdpRtpExtension(id: 3, uri: SdpRtpExtension.transportCcUri),
+  ];
+
+  List<SdpRtpExtension> _extensionsFor(MediaKind kind) =>
+      (kind == MediaKind.video
+          ? _config.videoHeaderExtensions
+          : _config.audioHeaderExtensions) ??
+      _defaultExtensions;
+
+  /// After an answer is applied, record the extension ids each section
+  /// actually negotiated.
+  void _applyNegotiatedExtensions(RTCSessionDescription answer) {
+    final byMid = <String, Map<String, int>>{};
+    for (final m in parseSdp(answer.sdp).mediaList) {
+      final mid = m['mid']?.toString();
+      if (mid == null) continue;
+      byMid[mid] = {
+        for (final e in (m['ext'] as List? ?? const []).cast<Map>())
+          if (e['value'] is int) '${e['uri']}': e['value'] as int,
+      };
+    }
+    for (final t in _transceivers) {
+      final ext = byMid[t.mid];
+      if (ext != null) t.negotiatedExtensions = Map.unmodifiable(ext);
+    }
   }
 
   /// RTCP CNAME shared by every sender of this connection.
@@ -482,6 +525,10 @@ class RTCPeerConnection {
       supportedCodecs: supported,
       codecsForMid: perMid,
       sendersForMid: senders,
+      extensionsForKind: {
+        'audio': {for (final e in _extensionsFor(MediaKind.audio)) e.uri},
+        'video': {for (final e in _extensionsFor(MediaKind.video)) e.uri},
+      },
       candidates: _hostCandidates(),
       streamId: _streamId,
     ).toSdp();
@@ -541,6 +588,7 @@ class RTCPeerConnection {
         _pendingLocalDescription = null;
         _pendingRemoteDescription = null;
         _setSignalingState(RTCSignalingState.stable);
+        _applyNegotiatedExtensions(description);
         break;
       case RTCSdpType.pranswer:
         _expectSignalingIn({
@@ -592,6 +640,7 @@ class RTCPeerConnection {
         _pendingLocalDescription = null;
         _pendingRemoteDescription = null;
         _setSignalingState(RTCSignalingState.stable);
+        _applyNegotiatedExtensions(description);
         // Only the first negotiation moves the connection forward; a
         // renegotiation of a live connection must not regress its state.
         if (_iceConnectionState == RTCIceConnectionState.newState) {

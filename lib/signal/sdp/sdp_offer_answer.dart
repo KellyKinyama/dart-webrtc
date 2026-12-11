@@ -124,11 +124,13 @@ class SdpOfferBuilder {
     DtlsSetup setup = DtlsSetup.actpass,
     String? trackId,
     SdpSenderInfo? sender,
+    List<SdpRtpExtension>? extensions,
   }) {
     if (codecs.isEmpty) {
       throw ArgumentError('addVideo requires at least one codec');
     }
-    final m = _newMedia('video', mid, direction, setup, trackId, sender);
+    final m = _newMedia(
+        'video', mid, direction, setup, trackId, sender, extensions);
     for (final c in codecs) {
       c.applyTo(m);
     }
@@ -143,11 +145,13 @@ class SdpOfferBuilder {
     DtlsSetup setup = DtlsSetup.actpass,
     String? trackId,
     SdpSenderInfo? sender,
+    List<SdpRtpExtension>? extensions,
   }) {
     if (codecs.isEmpty) {
       throw ArgumentError('addAudio requires at least one codec');
     }
-    final m = _newMedia('audio', mid, direction, setup, trackId, sender);
+    final m = _newMedia(
+        'audio', mid, direction, setup, trackId, sender, extensions);
     for (final c in codecs) {
       c.applyTo(m);
     }
@@ -155,7 +159,8 @@ class SdpOfferBuilder {
   }
 
   Map<String, dynamic> _newMedia(String type, String mid, SdpDirection dir,
-      DtlsSetup setup, String? trackId, SdpSenderInfo? sender) {
+      DtlsSetup setup, String? trackId, SdpSenderInfo? sender,
+      [List<SdpRtpExtension>? sectionExtensions]) {
     final tid = sender?.trackId ?? trackId ?? _newId();
     final m = <String, dynamic>{
       'type': type,
@@ -179,7 +184,7 @@ class SdpOfferBuilder {
       'msid': '$streamId $tid',
       'candidates': candidates.map((c) => c.toMap()).toList(),
     };
-    for (final ext in extensions) {
+    for (final ext in sectionExtensions ?? extensions) {
       ext.applyTo(m);
     }
     if (sender != null) {
@@ -242,6 +247,9 @@ class SdpAnswerBuilder {
   /// `RTCRtpTransceiver.setCodecPreferences`).
   final Map<String, List<SdpCodec>> codecsForMid;
 
+  /// Per-media-kind (`audio` / `video`) overrides of [supportedExtensions].
+  final Map<String, Set<String>> extensionsForKind;
+
   /// Local senders keyed by `mid`; advertised only in sections whose
   /// answered direction includes sending.
   final Map<String, SdpSenderInfo> sendersForMid;
@@ -274,6 +282,7 @@ class SdpAnswerBuilder {
     required this.supportedCodecs,
     this.codecsForMid = const {},
     this.sendersForMid = const {},
+    this.extensionsForKind = const {},
     this.candidates = const [],
     String? streamId,
     String? sessionId,
@@ -351,11 +360,13 @@ class SdpAnswerBuilder {
       // Mirror header extensions whose URIs are on our allowlist, keeping
       // the offerer's IDs (BUNDLE requires identical IDs across sections).
       final offeredExt = (om['ext'] as List?)?.cast<Map>() ?? const [];
+      final allowed =
+          extensionsForKind[om['type']?.toString()] ?? supportedExtensions;
       for (final e in offeredExt) {
         final uri = e['uri']?.toString();
         final id = e['value'];
         if (uri == null || id is! int) continue;
-        if (!supportedExtensions.contains(uri)) continue;
+        if (!allowed.contains(uri)) continue;
         SdpRtpExtension(id: id, uri: uri).applyTo(am);
       }
 

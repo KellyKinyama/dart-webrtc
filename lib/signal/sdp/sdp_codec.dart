@@ -470,4 +470,21 @@ class SdpRtpExtension {
 
   /// `urn:ietf:params:rtp-hdrext:toffset` — RTP timestamp offset.
   static const String toffsetUri = 'urn:ietf:params:rtp-hdrext:toffset';
+
+  /// RID of a simulcast encoding (RFC 8852).
+  static const String ridUri = 'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id';
+
+  /// RID of the stream an RTX packet repairs (RFC 8852).
+  static const String repairedRidUri =
+      'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id';
+
+  /// AV1 / SVC dependency descriptor.
+  static const String dependencyDescriptorUri =
+      'https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension';
+
+  /// Client-to-mixer audio level (RFC 6464).
+  static const String audioLevelUri = 'urn:ietf:params:rtp-hdrext:ssrc-audio-level';
+
+  /// Coordination of video orientation (3GPP TS 26.114).
+  static const String videoOrientationUri = 'urn:3gpp:video-orientation';
 }

@@ -1,5 +1,13 @@
 ## 1.1.0
 
+- RTP header extensions (W7): `RTCConfiguration.audioHeaderExtensions` /
+  `videoHeaderExtensions` choose what offers advertise and what answers
+  accept, per media kind (null keeps mid / abs-send-time / transport-cc).
+  New URIs: `SdpRtpExtension.ridUri`, `repairedRidUri`,
+  `dependencyDescriptorUri`, `audioLevelUri`, `videoOrientationUri`.
+  `RTCRtpTransceiver.negotiatedExtensions` (URI → id) is filled when an
+  answer is applied. `SdpOfferBuilder.addVideo/addAudio(extensions:)` and
+  `SdpAnswerBuilder.extensionsForKind` carry the per-section lists.
 - ICE restart (W10): `RTCPeerConnection.restartIce()` and
   `createOffer(iceRestart: true)` generate fresh ICE credentials; a remote
   offer with a new `ice-ufrag` is answered with fresh credentials too
