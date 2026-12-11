@@ -945,6 +945,9 @@ class RTCPeerConnection {
         _demux.noteSentRtp(t, rtp);
         return _transport!.sendRtp(p, rtp);
       };
+      Future<bool> rtcp(Uint8List b) => _transport!.sendRtcp(p, b);
+      t.sender.rtcpHook = rtcp;
+      t.receiver.rtcpHook = rtcp;
     }
     _setIceConnectionState(RTCIceConnectionState.connected);
     _setConnectionState(RTCPeerConnectionState.connected);
