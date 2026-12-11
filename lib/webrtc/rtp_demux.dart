@@ -43,6 +43,9 @@ class RtpDemuxer {
   final Map<int, List<RTCRtpTransceiver>> _byPt = {};
   List<RTCRtpTransceiver> _receiving = const [];
   int? _midExtId;
+  int? _ridExtId;
+  int? _repairedRidExtId;
+  final Map<int, String> _ridBySsrc = {};
 
   /// Transceivers that may receive RTP under the current descriptions.
   List<RTCRtpTransceiver> get receiving => _receiving;
@@ -58,6 +61,8 @@ class RtpDemuxer {
     _byMid.clear();
     _byPt.clear();
     _midExtId = null;
+    _ridExtId = null;
+    _repairedRidExtId = null;
 
     final localByMid = _sectionsByMid(local);
     final remoteByMid = _sectionsByMid(remote);
@@ -94,17 +99,35 @@ class RtpDemuxer {
         _remoteSsrcs[ssrc] = t;
       }
       _midExtId ??= _extId(rm, SdpRtpExtension.midUri);
+      _ridExtId ??= _extId(rm, SdpRtpExtension.ridUri);
+      _repairedRidExtId ??= _extId(rm, SdpRtpExtension.repairedRidUri);
     }
 
     _remoteSsrcs.removeWhere((_, t) => !receiving.contains(t));
+    _ridBySsrc.removeWhere((ssrc, _) => !_remoteSsrcs.containsKey(ssrc));
     _receiving = List.unmodifiable(receiving);
   }
 
   /// The transceiver [rtp] belongs to, or null if it can't be attributed.
+  /// Also sets [lastRid].
   RTCRtpTransceiver? routeRtp(Uint8List rtp) {
-    final h = _RtpView.parse(rtp, _midExtId);
+    lastRid = null;
+    final h = _RtpView.parse(rtp, _midExtId, _ridExtId, _repairedRidExtId);
     if (h == null) return null;
+    final t = _route(h);
+    if (t == null) return null;
+    final rid = h.rid ?? h.repairedRid;
+    if (rid != null) _ridBySsrc[h.ssrc] = rid;
+    lastRid = rid ?? _ridBySsrc[h.ssrc];
+    return t;
+  }
 
+  /// Simulcast RID (from `rtp-stream-id`, `repaired-rtp-stream-id` or an
+  /// SSRC bound by an earlier packet) of the packet last passed to
+  /// [routeRtp]; null if unknown or not simulcast.
+  String? lastRid;
+
+  RTCRtpTransceiver? _route(_RtpView h) {
     final mid = h.mid;
     if (mid != null) {
       final t = _byMid[mid];
@@ -261,20 +284,24 @@ int _u32(Uint8List b, int o) =>
     0xffffffff;
 
 /// Minimal RTP header view: just what routing needs, no allocation for
-/// packets without the mid extension.
+/// packets without the string extensions it looks for.
 class _RtpView {
   final int ssrc;
   final int payloadType;
   final String? mid;
+  final String? rid;
+  final String? repairedRid;
 
-  _RtpView(this.ssrc, this.payloadType, this.mid);
+  _RtpView(this.ssrc, this.payloadType,
+      [this.mid, this.rid, this.repairedRid]);
 
-  static _RtpView? parse(Uint8List b, int? midExtId) {
+  static _RtpView? parse(
+      Uint8List b, int? midExtId, int? ridExtId, int? repairedRidExtId) {
     if (b.length < 12 || (b[0] >> 6) != 2) return null;
     final ssrc = _u32(b, 8);
     final pt = b[1] & 0x7f;
     final hasExt = (b[0] & 0x10) != 0;
-    if (!hasExt) return _RtpView(ssrc, pt, null);
+    if (!hasExt) return _RtpView(ssrc, pt);
 
     final extStart = 12 + 4 * (b[0] & 0x0f);
     if (extStart + 4 > b.length) return null;
@@ -283,9 +310,19 @@ class _RtpView {
     final dataStart = extStart + 4;
     final end = dataStart + extLen;
     if (end > b.length) return null;
-    if (midExtId == null) return _RtpView(ssrc, pt, null);
+    if (midExtId == null && ridExtId == null && repairedRidExtId == null) {
+      return _RtpView(ssrc, pt);
+    }
 
-    String? mid;
+    String? mid, rid, repairedRid;
+    void take(int id, int from, int to) {
+      if (id != midExtId && id != ridExtId && id != repairedRidExtId) return;
+      final v = ascii.decode(b.sublist(from, to), allowInvalid: true);
+      if (id == midExtId) mid = v;
+      if (id == ridExtId) rid = v;
+      if (id == repairedRidExtId) repairedRid = v;
+    }
+
     if (profile == 0xBEDE) {
       // RFC 8285 one-byte header.
       var o = dataStart;
@@ -298,11 +335,7 @@ class _RtpView {
         if (id == 15) break;
         final len = (b[o] & 0x0f) + 1;
         if (o + 1 + len > end) return null;
-        if (id == midExtId) {
-          mid = ascii.decode(b.sublist(o + 1, o + 1 + len),
-              allowInvalid: true);
-          break;
-        }
+        take(id, o + 1, o + 1 + len);
         o += 1 + len;
       }
     } else if ((profile & 0xfff0) == 0x1000) {
@@ -316,14 +349,10 @@ class _RtpView {
         }
         final len = b[o + 1];
         if (o + 2 + len > end) return null;
-        if (id == midExtId) {
-          mid = ascii.decode(b.sublist(o + 2, o + 2 + len),
-              allowInvalid: true);
-          break;
-        }
+        take(id, o + 2, o + 2 + len);
         o += 2 + len;
       }
     }
-    return _RtpView(ssrc, pt, mid);
+    return _RtpView(ssrc, pt, mid, rid, repairedRid);
   }
 }

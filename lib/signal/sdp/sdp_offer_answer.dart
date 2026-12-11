@@ -250,6 +250,9 @@ class SdpAnswerBuilder {
   /// Per-media-kind (`audio` / `video`) overrides of [supportedExtensions].
   final Map<String, Set<String>> extensionsForKind;
 
+  /// Mirror offered `a=rid … send` / `a=simulcast:send` as `recv`.
+  final bool acceptSimulcast;
+
   /// Local senders keyed by `mid`; advertised only in sections whose
   /// answered direction includes sending.
   final Map<String, SdpSenderInfo> sendersForMid;
@@ -283,6 +286,7 @@ class SdpAnswerBuilder {
     this.codecsForMid = const {},
     this.sendersForMid = const {},
     this.extensionsForKind = const {},
+    this.acceptSimulcast = false,
     this.candidates = const [],
     String? streamId,
     String? sessionId,
@@ -342,6 +346,7 @@ class SdpAnswerBuilder {
       picked.applyTo(am);
 
       final dir = _mirrorDirection(om);
+      if (acceptSimulcast) _mirrorSimulcast(om, am);
       final sender = sendersForMid[mid];
       if (sender != null &&
           (dir == SdpDirection.sendrecv || dir == SdpDirection.sendonly)) {
@@ -398,6 +403,23 @@ class SdpAnswerBuilder {
 
   /// Convenience: build and serialize in one call.
   String toSdp() => writeSdp(build());
+
+  /// Answer the offer's send-side RIDs / simulcast list as recv.
+  static void _mirrorSimulcast(
+      Map<String, dynamic> om, Map<String, dynamic> am) {
+    final rids = [
+      for (final r in (om['rids'] as List? ?? const []).cast<Map>())
+        if (r['direction'] == 'send') {'id': r['id'], 'direction': 'recv'},
+    ];
+    if (rids.isEmpty) return;
+    am['rids'] = rids;
+    final sc = om['simulcast'] as Map?;
+    if (sc == null) return;
+    final list = sc['dir1'] == 'send'
+        ? sc['list1']
+        : (sc['dir2'] == 'send' ? sc['list2'] : null);
+    if (list != null) am['simulcast'] = {'dir1': 'recv', 'list1': list};
+  }
 
   SdpCodec? _pickCodec(Map<String, dynamic> om) {
     final candidates =

@@ -146,6 +146,24 @@ class RTCRtpReceiver {
   /// Inbound decrypted RTP packets routed to this receiver.
   Stream<Uint8List> get onRtp => _rtpController.stream;
 
+  /// Simulcast RIDs the remote sends on this receiver (empty when not
+  /// simulcast). Set by `RTCPeerConnection`.
+  List<String> rids = const [];
+
+  final Map<String, StreamController<Uint8List>> _ridControllers = {};
+
+  /// RTP of one simulcast layer (including its RTX). Every packet is also
+  /// delivered on [onRtp].
+  Stream<Uint8List> onRtpForRid(String rid) => (_ridControllers[rid] ??=
+          StreamController<Uint8List>.broadcast())
+      .stream;
+
+  /// Used by [RTCPeerConnection] to deliver one simulcast layer's RTP.
+  void deliverRtpForRid(String rid, Uint8List bytes) {
+    final c = _ridControllers[rid];
+    if (c != null && !c.isClosed) c.add(bytes);
+  }
+
   /// Inbound decrypted RTCP packets routed to this receiver.
   Stream<Uint8List> get onRtcp => _rtcpController.stream;
 
@@ -162,6 +180,9 @@ class RTCRtpReceiver {
   void dispose() {
     _rtpController.close();
     _rtcpController.close();
+    for (final c in _ridControllers.values) {
+      c.close();
+    }
   }
 }
 

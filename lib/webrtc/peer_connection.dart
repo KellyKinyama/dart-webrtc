@@ -155,6 +155,12 @@ class RTCConfiguration {
   final List<SdpRtpExtension>? audioHeaderExtensions;
   final List<SdpRtpExtension>? videoHeaderExtensions;
 
+  /// Opt in to receiving simulcast: answers mirror the offer's `a=rid`
+  /// (as `recv`) and `a=simulcast`, accept the RID header extensions, and
+  /// `onTrack` fires once per RID. Off by default because every layer is
+  /// then delivered on the same receiver.
+  final bool acceptSimulcast;
+
   const RTCConfiguration({
     this.iceServers = const [],
     this.iceTransportPolicy = RTCIceTransportPolicy.all,
@@ -165,6 +171,7 @@ class RTCConfiguration {
     this.rtpDemux = RTCRtpDemuxPolicy.route,
     this.audioHeaderExtensions,
     this.videoHeaderExtensions,
+    this.acceptSimulcast = false,
   });
 }
 
@@ -175,11 +182,15 @@ class RTCTrackEvent {
   final RTCRtpTransceiver transceiver;
   final List<MediaStream> streams;
 
+  /// Simulcast layer of this track; null when not simulcast.
+  final String? rid;
+
   const RTCTrackEvent({
     required this.track,
     required this.receiver,
     required this.transceiver,
     required this.streams,
+    this.rid,
   });
 }
 
@@ -527,8 +538,15 @@ class RTCPeerConnection {
       sendersForMid: senders,
       extensionsForKind: {
         'audio': {for (final e in _extensionsFor(MediaKind.audio)) e.uri},
-        'video': {for (final e in _extensionsFor(MediaKind.video)) e.uri},
+        'video': {
+          for (final e in _extensionsFor(MediaKind.video)) e.uri,
+          if (_config.acceptSimulcast) ...const [
+            SdpRtpExtension.ridUri,
+            SdpRtpExtension.repairedRidUri,
+          ],
+        },
       },
+      acceptSimulcast: _config.acceptSimulcast,
       candidates: _hostCandidates(),
       streamId: _streamId,
     ).toSdp();
@@ -989,12 +1007,33 @@ class RTCPeerConnection {
           msid.first.isNotEmpty && msid.first != '-' ? msid.first : _streamId;
       t.receiver.track ??= MediaStreamTrack(
           kind: t.kind, id: msid.length > 1 ? msid[1] : null);
-      onTrack?.call(RTCTrackEvent(
-        track: t.receiver.track!,
-        receiver: t.receiver,
-        transceiver: t,
-        streams: [MediaStream(id: streamId)],
-      ));
+      final rids = _config.acceptSimulcast
+          ? [
+              for (final r in (m['rids'] as List? ?? const []).cast<Map>())
+                if (r['direction'] == 'send') '${r['id']}',
+            ]
+          : const <String>[];
+      t.receiver.rids = List.unmodifiable(rids);
+      final stream = MediaStream(id: streamId);
+      if (rids.isEmpty) {
+        onTrack?.call(RTCTrackEvent(
+          track: t.receiver.track!,
+          receiver: t.receiver,
+          transceiver: t,
+          streams: [stream],
+        ));
+        continue;
+      }
+      for (final rid in rids) {
+        onTrack?.call(RTCTrackEvent(
+          track: MediaStreamTrack(
+              kind: t.kind, id: '${t.receiver.track!.id}:$rid'),
+          receiver: t.receiver,
+          transceiver: t,
+          streams: [stream],
+          rid: rid,
+        ));
+      }
     }
   }
 
@@ -1084,6 +1123,10 @@ class RTCPeerConnection {
     final target = _demux.routeRtp(rtp);
     if (target != null) {
       target.receiver.deliverRtp(rtp);
+      final rid = _demux.lastRid;
+      if (rid != null && target.receiver.rids.contains(rid)) {
+        target.receiver.deliverRtpForRid(rid, rtp);
+      }
       return;
     }
     final unhandled = onUnhandledRtp;

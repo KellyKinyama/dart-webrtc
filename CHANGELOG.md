@@ -1,5 +1,12 @@
 ## 1.1.0
 
+- Simulcast receive (W8), opt-in via `RTCConfiguration.acceptSimulcast`:
+  answers mirror `a=rid:… send` as `recv` and `a=simulcast:send` as
+  `recv`, and accept the RID / repaired-RID extensions. `onTrack` fires
+  once per RID (`RTCTrackEvent.rid`); `RTCRtpReceiver.rids` and
+  `onRtpForRid(rid)` deliver each layer (RTX via repaired-RID, later
+  packets via the learnt SSRC) while `onRtp` keeps carrying everything.
+  `RtpDemuxer.lastRid` exposes the layer of the last routed packet.
 - RTP header extensions (W7): `RTCConfiguration.audioHeaderExtensions` /
   `videoHeaderExtensions` choose what offers advertise and what answers
   accept, per media kind (null keeps mid / abs-send-time / transport-cc).
