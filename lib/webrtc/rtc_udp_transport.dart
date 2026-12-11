@@ -57,8 +57,10 @@ class _PeerKey {
 
 /// Per-peer state: DTLS session + lazily-initialized SRTP context.
 class RtcPeerTransport {
-  final InternetAddress remoteAddress;
-  final int remotePort;
+  /// Current remote address. Changes when the transport migrates the peer
+  /// to a newly nominated path (see [RtcUdpTransport.migrateOnNomination]).
+  InternetAddress remoteAddress;
+  int remotePort;
   final DtlsSession dtlsSession;
   SRTPContext? srtp;
 
@@ -136,6 +138,16 @@ class RtcUdpTransport {
   /// ICE password used to validate inbound STUN binding requests. Changed
   /// by `RTCPeerConnection` on ICE restart.
   String stunPassword;
+
+  /// When true, an authenticated USE-CANDIDATE check from a new address
+  /// moves the (single) secured peer — DTLS session and SRTP keys — to that
+  /// address, as after an ICE restart or network change. Only safe when the
+  /// transport serves one remote ICE agent, which is why
+  /// `RTCPeerConnection.bind` enables it and raw transports don't.
+  bool migrateOnNomination = false;
+
+  /// Fired after a peer moved to a new address.
+  void Function(RtcPeerTransport peer)? onPeerMigrated;
 
   final ProtectionProfile _protectionProfile;
   final Map<_PeerKey, RtcPeerTransport> _peers = {};
@@ -450,6 +462,16 @@ class RtcUdpTransport {
         }
       }
 
+      RtcPeerTransport? migrated;
+      if (migrateOnNomination &&
+          (peer == null || !peer.isSecure) &&
+          parsed.messageType.method == stun.StunMessageMethod.binding &&
+          parsed.messageType.messageClass == stun.StunMessageClass.request &&
+          parsed.attributes.containsKey(stun.StunAttributeType.useCandidate)) {
+        migrated = _migrateSecuredPeerTo(key, dg.address, dg.port);
+        if (migrated != null) peer = migrated;
+      }
+
       if (peer == null) {
         if (_peers.length >= _maxPeers) {
           if (_verbose) {
@@ -481,6 +503,7 @@ class RtcUdpTransport {
       );
       // Update ICE attributes from the already-validated request.
       _applyIceAttributes(parsed, peer);
+      if (migrated != null) onPeerMigrated?.call(migrated);
       return;
     }
 
@@ -662,6 +685,27 @@ class RtcUdpTransport {
       completer.completeError(e);
     }
     return true;
+  }
+
+  /// Move the single secured peer to [address]:[port]; null if there is no
+  /// secured peer, or more than one (the owner of the new path would be
+  /// ambiguous). An unsecured peer already at [key] is replaced.
+  RtcPeerTransport? _migrateSecuredPeerTo(
+      _PeerKey key, InternetAddress address, int port) {
+    RtcPeerTransport? secured;
+    for (final p in _peers.values) {
+      if (!p.isSecure) continue;
+      if (secured != null) return null;
+      secured = p;
+    }
+    if (secured == null) return null;
+    _peers.remove(_PeerKey(secured.remoteAddress.address, secured.remotePort));
+    _peers.remove(key)?.disposeSrtp();
+    secured
+      ..remoteAddress = address
+      ..remotePort = port;
+    _peers[key] = secured;
+    return secured;
   }
 
   void _initSrtpForPeer(RtcPeerTransport peer) {

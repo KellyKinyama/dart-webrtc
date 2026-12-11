@@ -1,5 +1,11 @@
 ## 1.1.0
 
+- Peer migration (W10b): with `RtcUdpTransport.migrateOnNomination` (set
+  by `RTCPeerConnection.bind`), an authenticated USE-CANDIDATE check from
+  a new address moves the single secured peer — DTLS session and SRTP keys
+  — to that address (`onPeerMigrated`), so media survives an ICE restart
+  or network change. `RtcPeerTransport.remoteAddress` / `remotePort` are
+  now mutable. Raw transports keep the old behaviour.
 - Simulcast receive (W8), opt-in via `RTCConfiguration.acceptSimulcast`:
   answers mirror `a=rid:… send` as `recv` and `a=simulcast:send` as
   `recv`, and accept the RID / repaired-RID extensions. `onTrack` fires
@@ -20,9 +26,8 @@
   offer with a new `ice-ufrag` is answered with fresh credentials too
   (RFC 8445 §9). Applying the local description updates the transport's
   STUN password (`RtcUdpTransport.stunPassword` is now settable), unless
-  `bind(stunPassword:)` pinned one. Known limit: a restart that moves the
-  browser to a new address needs DTLS state to follow the peer, which the
-  transport doesn't do yet.
+  `bind(stunPassword:)` pinned one. A restart that moves the browser to a
+  new address keeps its DTLS/SRTP state via peer migration (W10b).
 - Renegotiation on a live connection (W5): transceivers added after DTLS
   (locally or by a remote re-offer) can send RTP/RTCP; `onTrack` fires once
   when the remote starts sending a section (and again only after it

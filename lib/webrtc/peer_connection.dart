@@ -726,6 +726,9 @@ class RTCPeerConnection {
       stunPassword: stunPassword ?? _pwd,
     );
     _customStunPassword = stunPassword != null;
+    // One RTCPeerConnection = one remote ICE agent, so a nominated new
+    // path always belongs to the existing DTLS association.
+    transport.migrateOnNomination = true;
     _transport = transport;
     _announceAddress = announceAddress;
 
