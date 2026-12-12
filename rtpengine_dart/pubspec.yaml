@@ -21,6 +21,6 @@ dependencies:
   crypto: ^3.0.8
   media_termination:
     path: ../media_termination
-  pointycastle: ^3.9.1
+  pointycastle: '>=3.9.1 <5.0.0'
   pure_dart_webrtc:
     path: ..
