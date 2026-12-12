@@ -1,3 +1,10 @@
+## Unreleased
+
+- `DtlsClient`: datagrams that aren't DTLS (RFC 7983: STUN answers,
+  SRTP) never reach the handshake, which used to fail on them; they go to
+  `onApplicationDatagram` or are dropped. `beforeHandshake` runs on the
+  bound socket before the ClientHello (ICE checks, as a browser sends).
+
 ## 1.1.0
 
 - TURN server (W14), `package:pure_dart_webrtc/turn.dart`: `TurnServer`

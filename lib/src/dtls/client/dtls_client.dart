@@ -179,10 +179,16 @@ class DtlsClient {
     this.serverPort, {
     EcdsaCert? certificate,
     this.srtpProfiles = const [0x0007, 0x0001],
+    this.beforeHandshake,
   }) : certificate = certificate ?? generateSelfSignedCertificate();
 
   final EcdsaCert certificate;
   final List<int> srtpProfiles;
+
+  /// Run on the bound socket before the ClientHello, as a browser runs
+  /// its ICE checks before DTLS (answers to them are dropped, or go to
+  /// [onApplicationDatagram]).
+  final Future<void> Function(RawDatagramSocket socket)? beforeHandshake;
 
   /// The `use_srtp` profile the server chose, `null` when it chose none.
   int? srtpProfile;
@@ -226,6 +232,7 @@ class DtlsClient {
     // records on loopback. Best-effort across platforms.
     _trySetRcvBuf(_socket, 1 << 20);
     _sub = _socket.listen(_onEvent);
+    await beforeHandshake?.call(_socket);
 
     final keys = generateP256Keys();
     _clientPrivateKey = keys.privateKey;
@@ -297,8 +304,8 @@ class DtlsClient {
     _clientRecordSeq = 0;
 
     // Compute client Finished verify_data over current transcript.
-    final clientVerifyData = prfVerifyDataClient(
-        _masterSecret!, _concatTranscript(includeFinished: false, verify: true));
+    final clientVerifyData = prfVerifyDataClient(_masterSecret!,
+        _concatTranscript(includeFinished: false, verify: true));
     final finishedBody = clientVerifyData;
     final finishedHandshake = _wrapHandshake(_hsTypeFinished, finishedBody);
     _sent[_hsTypeFinished] = finishedHandshake;
@@ -672,14 +679,11 @@ class DtlsClient {
     while (true) {
       final dg = _socket.receive();
       if (dg == null) break;
-      // After the handshake completes, route non-DTLS datagrams to the
-      // application sink (typically an SRTP client). DTLS records and
-      // anything that *looks* like one (content-type 20-23) still goes
-      // through the handshake state machine.
-      if (_handshakeDone.isCompleted &&
-          onApplicationDatagram != null &&
-          !_looksLikeDtls(dg.data)) {
-        onApplicationDatagram!(dg);
+      // Non-DTLS datagrams (RFC 7983: STUN answers, SRTP) never enter the
+      // handshake state machine: they go to the application sink when
+      // there is one, and are dropped otherwise.
+      if (!_looksLikeDtls(dg.data)) {
+        onApplicationDatagram?.call(dg);
         continue;
       }
       _incoming.add(dg.data);
