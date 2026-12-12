@@ -1,4 +1,4 @@
-// TURN server over UDP (RFC 8656) with long-term credentials
+// TURN server (RFC 8656) over UDP, TCP and TLS, with long-term credentials
 // (RFC 8489 §9.2) and TURN REST credential helpers.
 
 import 'dart:async';
@@ -29,9 +29,25 @@ String? Function(String username) turnRestPasswordLookup(String secret,
       return turnRestPassword(secret, username);
     };
 
+/// Where a request came from, and how to answer: a UDP source, or a TCP
+/// or TLS connection (RFC 8656 §3.1: the client's transport to the server;
+/// relaying is always UDP).
+final class _From {
+  _From(this.address, this.port, this.send, {this.stream = false});
+
+  final InternetAddress address;
+  final int port;
+  final void Function(Uint8List bytes) send;
+
+  /// A TCP or TLS connection: ChannelData is padded to 4 bytes (§12.5).
+  final bool stream;
+
+  /// The 5-tuple an allocation belongs to.
+  String get key => '${stream ? 'tcp' : 'udp'}:${address.address}:$port';
+}
+
 class _Allocation {
-  final InternetAddress clientAddress;
-  final int clientPort;
+  final _From client;
   final RawDatagramSocket relay;
   final String username;
   final Uint8List key;
@@ -42,12 +58,12 @@ class _Allocation {
   final Map<int, DateTime> channelExpires = {};
   StreamSubscription<RawSocketEvent>? sub;
 
-  _Allocation(this.clientAddress, this.clientPort, this.relay, this.username,
-      this.key, this.expires);
+  _Allocation(this.client, this.relay, this.username, this.key, this.expires);
 }
 
-/// A UDP TURN server: allocations, permissions, channels, Send / Data
-/// indications and ChannelData.
+/// A TURN server: allocations, permissions, channels, Send / Data
+/// indications and ChannelData. Clients reach it over UDP, and over TCP
+/// or TLS for each [serve]d listener (for those whose UDP is blocked).
 class TurnServer {
   final RawDatagramSocket _socket;
   final String realm;
@@ -61,9 +77,16 @@ class TurnServer {
   final Duration channelLifetime;
   final Duration nonceLifetime;
 
+  /// Which peers relays may reach, when set: others get 403 Forbidden
+  /// (RFC 8656 §9.1) and nothing is sent to them. Keeps a relay meant for
+  /// one service from reaching anything else on its network.
+  final bool Function(InternetAddress address, int port)? allowPeer;
+
   final Map<String, DateTime> _nonces = {};
   final Map<String, _Allocation> _allocations = {};
   StreamSubscription<RawSocketEvent>? _sub;
+  final List<StreamSubscription<Socket>> _listeners = [];
+  final Set<Socket> _connections = {};
   Timer? _sweeper;
   bool _closed = false;
   final Random _rnd = Random.secure();
@@ -80,6 +103,7 @@ class TurnServer {
     this.permissionLifetime,
     this.channelLifetime,
     this.nonceLifetime,
+    this.allowPeer,
   );
 
   /// Listen on [address]:[port]. Relays bind on [relayAddress] (default
@@ -98,6 +122,7 @@ class TurnServer {
     Duration permissionLifetime = const Duration(minutes: 5),
     Duration channelLifetime = const Duration(minutes: 10),
     Duration nonceLifetime = const Duration(hours: 1),
+    bool Function(InternetAddress address, int port)? allowPeer,
   }) async {
     final s = TurnServer._(
       await RawDatagramSocket.bind(address, port),
@@ -111,12 +136,23 @@ class TurnServer {
       permissionLifetime,
       channelLifetime,
       nonceLifetime,
+      allowPeer,
     );
     s._sub = s._socket.listen(s._onEvent);
-    s._sweeper =
-        Timer.periodic(const Duration(seconds: 30), (_) => s.sweep());
+    s._sweeper = Timer.periodic(const Duration(seconds: 30), (_) => s.sweep());
     return s;
   }
+
+  /// Also take clients over the TCP or TLS [connections] (a
+  /// `ServerSocket` or `SecureServerSocket`): STUN messages and ChannelData
+  /// framed on the stream (RFC 8656 §12.5). An allocation made over a
+  /// connection ends with it.
+  void serve(Stream<Socket> connections) {
+    _listeners.add(connections.listen(_onConnection));
+  }
+
+  /// TCP or TLS connections open now.
+  int get connectionCount => _connections.length;
 
   InternetAddress get address => _socket.address;
   int get port => _socket.port;
@@ -147,6 +183,13 @@ class TurnServer {
       _delete(key);
     }
     await _sub?.cancel();
+    for (final l in _listeners) {
+      await l.cancel();
+    }
+    for (final c in [..._connections]) {
+      c.destroy();
+    }
+    _connections.clear();
     _socket.close();
   }
 
@@ -157,15 +200,71 @@ class TurnServer {
     final dg = _socket.receive();
     if (dg == null) return;
     try {
-      _handle(dg);
+      _handle(
+          dg.data,
+          _From(dg.address, dg.port,
+              (b) => _socket.send(b, dg.address, dg.port)));
     } catch (_) {
       // Never let one malformed datagram take the server down.
     }
   }
 
-  void _handle(Datagram dg) {
-    final data = dg.data;
-    final tuple = _tupleKey(dg.address, dg.port);
+  void _onConnection(Socket s) {
+    if (_closed) {
+      s.destroy();
+      return;
+    }
+    _connections.add(s);
+    try {
+      s.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {
+      // Not every socket takes it.
+    }
+    final from = _From(s.remoteAddress, s.remotePort, (b) {
+      try {
+        s.add(b);
+      } catch (_) {
+        // Closing.
+      }
+    }, stream: true);
+    var buffered = Uint8List(0);
+    void done() {
+      if (!_connections.remove(s)) return;
+      _delete(from.key);
+      s.destroy();
+    }
+
+    s.listen((chunk) {
+      buffered = buffered.isEmpty
+          ? Uint8List.fromList(chunk)
+          : (BytesBuilder(copy: false)
+                ..add(buffered)
+                ..add(chunk))
+              .takeBytes();
+      while (buffered.length >= 4) {
+        final length = (buffered[2] << 8) | buffered[3];
+        final channelData = buffered[0] >> 6 == 1;
+        if (buffered[0] >> 6 > 1) {
+          done(); // not TURN: the stream can't be resynchronised
+          return;
+        }
+        // ChannelData is padded to 4 on a stream.
+        final frame = channelData ? 4 + ((length + 3) & ~3) : 20 + length;
+        if (buffered.length < frame) break;
+        final message = Uint8List.fromList(
+            buffered.sublist(0, channelData ? 4 + length : frame));
+        buffered = Uint8List.sublistView(buffered, frame);
+        try {
+          _handle(message, from);
+        } catch (_) {
+          // As for datagrams.
+        }
+      }
+    }, onDone: done, onError: (_) => done(), cancelOnError: true);
+  }
+
+  void _handle(Uint8List data, _From dg) {
+    final tuple = dg.key;
 
     if (data.isNotEmpty && (data[0] & 0xc0) == 0x40) {
       final cd = decodeChannelData(data);
@@ -173,6 +272,7 @@ class TurnServer {
       if (cd == null || a == null) return;
       final peer = a.channels[cd.$1];
       if (peer == null || !_permitted(a, peer.$1)) return;
+      if (!_allowed(peer.$1, peer.$2)) return;
       a.relay.send(cd.$2, peer.$1, peer.$2);
       return;
     }
@@ -187,16 +287,19 @@ class TurnServer {
     if (msg.cls != StunClass.request) return;
 
     if (msg.method == StunMethodNumber.binding) {
-      _reply(dg, StunPacket.response(msg, [
-        StunAttr.xorAddress(StunAttr.xorMappedAddress, dg.address, dg.port),
-      ]));
+      _reply(
+          dg,
+          StunPacket.response(msg, [
+            StunAttr.xorAddress(StunAttr.xorMappedAddress, dg.address, dg.port),
+          ]));
       return;
     }
 
     final key = _authenticate(dg, msg);
     if (key == null) return;
     final existing = _allocations[tuple];
-    if (existing != null && existing.username != msg.string(StunAttr.username)) {
+    if (existing != null &&
+        existing.username != msg.string(StunAttr.username)) {
       _error(dg, msg, 441, 'Wrong Credentials', key);
       return;
     }
@@ -216,14 +319,16 @@ class TurnServer {
 
   /// Long-term credential check; replies with 400/401/438 and returns null
   /// on failure.
-  Uint8List? _authenticate(Datagram dg, StunPacket msg) {
+  Uint8List? _authenticate(_From dg, StunPacket msg) {
     if (msg.attr(StunAttr.messageIntegrity) == null) {
       _challenge(dg, msg, 401, 'Unauthorized');
       return null;
     }
     final username = msg.string(StunAttr.username);
     final nonce = msg.string(StunAttr.nonce);
-    if (username == null || nonce == null || msg.string(StunAttr.realm) == null) {
+    if (username == null ||
+        nonce == null ||
+        msg.string(StunAttr.realm) == null) {
       _error(dg, msg, 400, 'Bad Request');
       return null;
     }
@@ -233,7 +338,8 @@ class TurnServer {
       return null;
     }
     final password = passwordFor(username);
-    final key = password == null ? null : turnLongTermKey(username, realm, password);
+    final key =
+        password == null ? null : turnLongTermKey(username, realm, password);
     if (key == null || !msg.verifyIntegrity(key)) {
       _challenge(dg, msg, 401, 'Unauthorized');
       return null;
@@ -241,7 +347,7 @@ class TurnServer {
     return key;
   }
 
-  void _onAllocate(Datagram dg, StunPacket msg, String tuple, Uint8List key) {
+  void _onAllocate(_From dg, StunPacket msg, String tuple, Uint8List key) {
     if (_allocations.containsKey(tuple)) {
       _error(dg, msg, 437, 'Allocation Mismatch', key);
       return;
@@ -262,8 +368,8 @@ class TurnServer {
         return;
       }
       final lifetime = _lifetime(msg.uint32(StunAttr.lifetime));
-      final a = _Allocation(dg.address, dg.port, relay,
-          msg.string(StunAttr.username)!, key, _clock().add(lifetime));
+      final a = _Allocation(dg, relay, msg.string(StunAttr.username)!, key,
+          _clock().add(lifetime));
       a.sub = relay.listen((e) => _onRelay(a, e));
       _allocations[tuple] = a;
       _reply(
@@ -271,15 +377,14 @@ class TurnServer {
           StunPacket.response(msg, [
             StunAttr.xorAddress(StunAttr.xorRelayedAddress,
                 _relayAnnounce ?? relay.address, relay.port),
-            StunAttr.xorAddress(
-                StunAttr.xorMappedAddress, dg.address, dg.port),
+            StunAttr.xorAddress(StunAttr.xorMappedAddress, dg.address, dg.port),
             StunAttr.uint32(StunAttr.lifetime, lifetime.inSeconds),
           ]),
           key);
     }, onError: (_) => _error(dg, msg, 508, 'Insufficient Capacity', key));
   }
 
-  void _onRefresh(Datagram dg, StunPacket msg, String tuple, Uint8List key) {
+  void _onRefresh(_From dg, StunPacket msg, String tuple, Uint8List key) {
     final a = _allocations[tuple];
     if (a == null) {
       _error(dg, msg, 437, 'Allocation Mismatch', key);
@@ -288,7 +393,8 @@ class TurnServer {
     final requested = msg.uint32(StunAttr.lifetime);
     if (requested == 0) {
       _delete(tuple);
-      _reply(dg,
+      _reply(
+          dg,
           StunPacket.response(msg, [StunAttr.uint32(StunAttr.lifetime, 0)]),
           key);
       return;
@@ -303,7 +409,7 @@ class TurnServer {
   }
 
   void _onCreatePermission(
-      Datagram dg, StunPacket msg, String tuple, Uint8List key) {
+      _From dg, StunPacket msg, String tuple, Uint8List key) {
     final a = _allocations[tuple];
     if (a == null) {
       _error(dg, msg, 437, 'Allocation Mismatch', key);
@@ -319,14 +425,17 @@ class TurnServer {
       _error(dg, msg, 400, 'Bad Request', key);
       return;
     }
+    if (peers.any((p) => !_allowed(p!.$1, p.$2))) {
+      _error(dg, msg, 403, 'Forbidden', key);
+      return;
+    }
     for (final p in peers) {
       a.permissions[p!.$1.address] = _clock().add(permissionLifetime);
     }
     _reply(dg, StunPacket.response(msg, const []), key);
   }
 
-  void _onChannelBind(
-      Datagram dg, StunPacket msg, String tuple, Uint8List key) {
+  void _onChannelBind(_From dg, StunPacket msg, String tuple, Uint8List key) {
     final a = _allocations[tuple];
     if (a == null) {
       _error(dg, msg, 437, 'Allocation Mismatch', key);
@@ -340,6 +449,10 @@ class TurnServer {
         channel < 0x4000 ||
         channel > 0x4fff) {
       _error(dg, msg, 400, 'Bad Request', key);
+      return;
+    }
+    if (!_allowed(peer.$1, peer.$2)) {
+      _error(dg, msg, 403, 'Forbidden', key);
       return;
     }
     final peerKey = _tupleKey(peer.$1, peer.$2);
@@ -362,7 +475,7 @@ class TurnServer {
     final peer = msg.address(StunAttr.xorPeerAddress);
     final data = msg.bytes(StunAttr.data);
     if (a == null || peer == null || data == null) return;
-    if (!_permitted(a, peer.$1)) return;
+    if (!_permitted(a, peer.$1) || !_allowed(peer.$1, peer.$2)) return;
     a.relay.send(data, peer.$1, peer.$2);
   }
 
@@ -374,20 +487,24 @@ class TurnServer {
     if (dg == null || !_permitted(a, dg.address)) return;
     final channel = a.channelOfPeer[_tupleKey(dg.address, dg.port)];
     if (channel != null) {
-      _socket.send(encodeChannelData(channel, dg.data), a.clientAddress,
-          a.clientPort);
+      var frame = encodeChannelData(channel, dg.data);
+      if (a.client.stream && frame.length % 4 != 0) {
+        frame = Uint8List(frame.length + 4 - frame.length % 4)
+          ..setRange(0, frame.length, frame);
+      }
+      a.client.send(frame);
       return;
     }
-    _socket.send(
-        StunPacket.indication(TurnMethod.data, [
-          StunAttr.xorAddress(StunAttr.xorPeerAddress, dg.address, dg.port),
-          StunAttr(StunAttr.data, dg.data),
-        ]).encode(),
-        a.clientAddress,
-        a.clientPort);
+    a.client.send(StunPacket.indication(TurnMethod.data, [
+      StunAttr.xorAddress(StunAttr.xorPeerAddress, dg.address, dg.port),
+      StunAttr(StunAttr.data, dg.data),
+    ]).encode());
   }
 
   // ---- helpers ------------------------------------------------------
+
+  bool _allowed(InternetAddress address, int port) =>
+      allowPeer?.call(address, port) ?? true;
 
   bool _permitted(_Allocation a, InternetAddress peer) {
     final exp = a.permissions[peer.address];
@@ -423,7 +540,7 @@ class TurnServer {
     return n;
   }
 
-  void _challenge(Datagram dg, StunPacket msg, int code, String reason) {
+  void _challenge(_From dg, StunPacket msg, int code, String reason) {
     _reply(
         dg,
         StunPacket.response(
@@ -436,16 +553,17 @@ class TurnServer {
             error: true));
   }
 
-  void _error(Datagram dg, StunPacket msg, int code, String reason,
+  void _error(_From dg, StunPacket msg, int code, String reason,
       [Uint8List? key]) {
-    _reply(dg,
+    _reply(
+        dg,
         StunPacket.response(msg, [StunAttr.error(code, reason)], error: true),
         key);
   }
 
-  void _reply(Datagram dg, StunPacket response, [Uint8List? key]) {
+  void _reply(_From dg, StunPacket response, [Uint8List? key]) {
     if (_closed) return;
-    _socket.send(response.encode(integrityKey: key), dg.address, dg.port);
+    dg.send(response.encode(integrityKey: key));
   }
 
   static String _tupleKey(InternetAddress a, int port) => '${a.address}:$port';

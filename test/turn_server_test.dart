@@ -1,4 +1,4 @@
-// W14 — TURN server (RFC 8656, UDP) with long-term credentials.
+// W14 — TURN server (RFC 8656; UDP and TCP) with long-term credentials.
 
 import 'dart:async';
 import 'dart:convert';
@@ -89,8 +89,8 @@ class _Client {
     return resp;
   }
 
-  void indication(int method, List<StunAttr> attrs) => sock.raw.send(
-      StunPacket.indication(method, attrs).encode(), _lo, server.port);
+  void indication(int method, List<StunAttr> attrs) => sock.raw
+      .send(StunPacket.indication(method, attrs).encode(), _lo, server.port);
 }
 
 void main() {
@@ -114,8 +114,7 @@ void main() {
   });
 
   group('authentication', () {
-    test('an unauthenticated Allocate gets 401 with REALM and NONCE',
-        () async {
+    test('an unauthenticated Allocate gets 401 with REALM and NONCE', () async {
       final r = await client.request(
           TurnMethod.allocate, [StunAttr.requestedTransport(17)],
           auth: false);
@@ -136,8 +135,8 @@ void main() {
 
     test('an unknown nonce gets 438 with a fresh nonce', () async {
       client.nonce = 'made-up-nonce';
-      final r = await client.request(
-          TurnMethod.allocate, [StunAttr.requestedTransport(17)]);
+      final r = await client
+          .request(TurnMethod.allocate, [StunAttr.requestedTransport(17)]);
       expect(r.errorCode, 438);
       expect(r.string(StunAttr.nonce), isNot('made-up-nonce'));
     });
@@ -178,8 +177,8 @@ void main() {
       var r = await client.request(
           TurnMethod.refresh, [StunAttr.uint32(StunAttr.lifetime, 99999)]);
       expect(r.uint32(StunAttr.lifetime), 3600);
-      r = await client.request(
-          TurnMethod.refresh, [StunAttr.uint32(StunAttr.lifetime, 0)]);
+      r = await client
+          .request(TurnMethod.refresh, [StunAttr.uint32(StunAttr.lifetime, 0)]);
       expect(r.cls, StunClass.successResponse);
       expect(server.allocationCount, 0);
       expect((await client.allocate()).cls, StunClass.successResponse);
@@ -187,8 +186,8 @@ void main() {
 
     test('a Refresh without an allocation gets 437', () async {
       await client.allocate();
-      await client.request(
-          TurnMethod.refresh, [StunAttr.uint32(StunAttr.lifetime, 0)]);
+      await client
+          .request(TurnMethod.refresh, [StunAttr.uint32(StunAttr.lifetime, 0)]);
       final r = await client.request(
           TurnMethod.refresh, [StunAttr.uint32(StunAttr.lifetime, 600)]);
       expect(r.errorCode, 437);
@@ -223,6 +222,41 @@ void main() {
     test('Send without a permission is dropped', () async {
       send([1, 2, 3]);
       await peer.expectSilence();
+    });
+
+    test('allowPeer: other peers get 403 and nothing', () async {
+      final guarded = await TurnServer.bind(_lo, 0,
+          realm: _realm,
+          passwordFor: (u) => _users[u],
+          clock: () => now,
+          allowPeer: (a, port) => port == peer.port);
+      addTearDown(guarded.close);
+      final c = _Client(await _Socket.bind(), guarded);
+      await c.allocate();
+      final other = await _Socket.bind();
+      final denied = await c.request(TurnMethod.createPermission,
+          [StunAttr.xorAddress(StunAttr.xorPeerAddress, _lo, other.port)]);
+      expect(denied.errorCode, 403);
+      final bind = await c.request(TurnMethod.channelBind, [
+        StunAttr.channelNumber(0x4000),
+        StunAttr.xorAddress(StunAttr.xorPeerAddress, _lo, other.port),
+      ]);
+      expect(bind.errorCode, 403);
+      // A permission is per IP: one for the allowed peer still doesn't
+      // let Send reach another port on it.
+      final ok = await c.request(TurnMethod.createPermission,
+          [StunAttr.xorAddress(StunAttr.xorPeerAddress, _lo, peer.port)]);
+      expect(ok.cls, StunClass.successResponse);
+      c.indication(TurnMethod.send, [
+        StunAttr.xorAddress(StunAttr.xorPeerAddress, _lo, other.port),
+        StunAttr(StunAttr.data, Uint8List.fromList([1])),
+      ]);
+      await other.expectSilence();
+      c.indication(TurnMethod.send, [
+        StunAttr.xorAddress(StunAttr.xorPeerAddress, _lo, peer.port),
+        StunAttr(StunAttr.data, Uint8List.fromList([2])),
+      ]);
+      expect((await peer.next()).data, [2]);
     });
 
     test('Send with a permission reaches the peer from the relayed address',
@@ -284,8 +318,7 @@ void main() {
       ]);
       expect(r.cls, StunClass.successResponse);
 
-      client.sock.raw
-          .send(encodeChannelData(0x4000, [5, 6]), _lo, server.port);
+      client.sock.raw.send(encodeChannelData(0x4000, [5, 6]), _lo, server.port);
       expect((await peer.next()).data, [5, 6]);
 
       peer.raw.send([7, 7, 7], _lo, relayed.$2);
@@ -322,8 +355,11 @@ void main() {
       const secret = 'shared-secret';
       final user = '${1800000000}:alice';
       final pass = turnRestPassword(secret, user);
-      expect(pass,
-          base64.encode(Hmac(sha1, utf8.encode(secret)).convert(utf8.encode(user)).bytes));
+      expect(
+          pass,
+          base64.encode(Hmac(sha1, utf8.encode(secret))
+              .convert(utf8.encode(user))
+              .bytes));
       final lookup = turnRestPasswordLookup(secret,
           clock: () => DateTime.fromMillisecondsSinceEpoch(1700000000 * 1000));
       expect(lookup(user), pass);
@@ -341,6 +377,111 @@ void main() {
       }
       await Future<void>.delayed(const Duration(milliseconds: 100));
       client.sock.got.clear();
+      expect((await client.allocate()).cls, StunClass.successResponse);
+    });
+  });
+
+  group('over TCP', () {
+    late ServerSocket listener;
+    late Socket tcp;
+    late StreamIterator<Uint8List> frames;
+    String? nonce;
+
+    /// Frames off the stream as the server does (RFC 8656 §12.5).
+    Stream<Uint8List> framed(Socket s) async* {
+      var buf = <int>[];
+      await for (final chunk in s) {
+        buf.addAll(chunk);
+        while (buf.length >= 4) {
+          final len = (buf[2] << 8) | buf[3];
+          final cd = buf[0] >> 6 == 1;
+          final frame = cd ? 4 + ((len + 3) & ~3) : 20 + len;
+          if (buf.length < frame) break;
+          expect(frame % 4, 0, reason: 'padded on a stream');
+          yield Uint8List.fromList(buf.sublist(0, cd ? 4 + len : frame));
+          buf = buf.sublist(frame);
+        }
+      }
+    }
+
+    /// Writes [bytes] in pieces, so framing can't lean on write boundaries.
+    Future<void> trickle(List<int> bytes) async {
+      for (var i = 0; i < bytes.length; i += 7) {
+        tcp.add(bytes.sublist(i, min(i + 7, bytes.length)));
+        await tcp.flush();
+      }
+    }
+
+    Future<StunPacket> request(int method, List<StunAttr> attrs) async {
+      final key = turnLongTermKey('alice', _realm, 'secret-pass');
+      final msg = StunPacket.request(method, [
+        ...attrs,
+        StunAttr.string(StunAttr.username, 'alice'),
+        StunAttr.string(StunAttr.realm, _realm),
+        if (nonce != null) StunAttr.string(StunAttr.nonce, nonce!),
+      ]);
+      await trickle(msg.encode(integrityKey: nonce == null ? null : key));
+      expect(
+          await frames.moveNext().timeout(const Duration(seconds: 2)), isTrue);
+      return StunPacket.decode(frames.current)!;
+    }
+
+    setUp(() async {
+      listener = await ServerSocket.bind(_lo, 0);
+      server.serve(listener);
+      tcp = await Socket.connect(_lo, listener.port);
+      addTearDown(tcp.destroy);
+      frames = StreamIterator(framed(tcp));
+      nonce = null;
+    });
+
+    test('allocates, relays ChannelData both ways, ends with the connection',
+        () async {
+      final first =
+          await request(TurnMethod.allocate, [StunAttr.requestedTransport(17)]);
+      expect(first.errorCode, 401);
+      nonce = first.string(StunAttr.nonce);
+      final alloc =
+          await request(TurnMethod.allocate, [StunAttr.requestedTransport(17)]);
+      expect(alloc.cls, StunClass.successResponse);
+      final relay = alloc.address(StunAttr.xorRelayedAddress)!;
+      expect(alloc.address(StunAttr.xorMappedAddress)!.$2, tcp.port);
+      expect(server.allocationCount, 1);
+
+      final bound = await request(TurnMethod.channelBind, [
+        StunAttr.channelNumber(0x4000),
+        StunAttr.xorAddress(StunAttr.xorPeerAddress, _lo, peer.port),
+      ]);
+      expect(bound.cls, StunClass.successResponse);
+
+      // Odd lengths: padding on the stream, none on the relayed datagram.
+      final up = encodeChannelData(0x4000, [1, 2, 3, 4, 5]);
+      await trickle([...up, 0, 0, 0]);
+      final atPeer = await peer.next();
+      expect(atPeer.data, [1, 2, 3, 4, 5]);
+
+      peer.raw.send([9, 8, 7], _lo, relay.$2);
+      expect(
+          await frames.moveNext().timeout(const Duration(seconds: 2)), isTrue);
+      final (ch, data) = decodeChannelData(frames.current)!;
+      expect(ch, 0x4000);
+      expect(data, [9, 8, 7]);
+
+      await tcp.close();
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (server.allocationCount > 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(server.allocationCount, 0);
+      expect(server.connectionCount, 0);
+    });
+
+    test('garbage closes the connection, the server carries on', () async {
+      tcp.add([0xff, 0xff, 0, 4, 1, 2, 3, 4]);
+      await tcp.flush();
+      expect(
+          await frames.moveNext().timeout(const Duration(seconds: 2)), isFalse);
+      expect(server.connectionCount, 0);
       expect((await client.allocate()).cls, StunClass.successResponse);
     });
   });

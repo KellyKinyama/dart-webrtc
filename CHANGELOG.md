@@ -1,5 +1,12 @@
 ## Unreleased
 
+- TURN over TCP and TLS: `TurnServer.serve(connections)` takes a
+  `ServerSocket` or `SecureServerSocket`; STUN and ChannelData framed on
+  the stream (RFC 8656 §12.5, ChannelData padded to 4 bytes); an allocation
+  ends with its connection; garbage closes the connection.
+- `TurnServer.bind(allowPeer:)`: peers relays may reach; others get 403
+  and nothing is relayed to them (a relay for one service can't reach the
+  rest of its network).
 - `DtlsClient`: datagrams that aren't DTLS (RFC 7983: STUN answers,
   SRTP) never reach the handshake, which used to fail on them; they go to
   `onApplicationDatagram` or are dropped. `beforeHandshake` runs on the

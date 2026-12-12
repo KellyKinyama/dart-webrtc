@@ -66,24 +66,25 @@ class StunAttr {
       StunAttr(type, Uint8List.fromList(utf8.encode(s)));
 
   factory StunAttr.uint32(int type, int v) => StunAttr(
-      type,
-      Uint8List(4)..buffer.asByteData().setUint32(0, v & 0xffffffff));
+      type, Uint8List(4)..buffer.asByteData().setUint32(0, v & 0xffffffff));
 
   /// REQUESTED-TRANSPORT (17 = UDP).
   factory StunAttr.requestedTransport(int protocol) =>
       StunAttr(requestedTransport_, Uint8List.fromList([protocol, 0, 0, 0]));
 
   /// CHANNEL-NUMBER.
-  factory StunAttr.channelNumber(int channel) => StunAttr(channelNumber_,
-      Uint8List.fromList([channel >> 8, channel & 0xff, 0, 0]));
+  factory StunAttr.channelNumber(int channel) => StunAttr(
+      channelNumber_, Uint8List.fromList([channel >> 8, channel & 0xff, 0, 0]));
 
   /// An XOR-*-ADDRESS attribute.
   factory StunAttr.xorAddress(int type, InternetAddress a, int port) =>
       StunAttr._xor(type, a, port);
 
   /// ERROR-CODE with a reason phrase.
-  factory StunAttr.error(int code, String reason) => StunAttr(errorCode,
-      Uint8List.fromList([0, 0, code ~/ 100, code % 100, ...utf8.encode(reason)]));
+  factory StunAttr.error(int code, String reason) => StunAttr(
+      errorCode,
+      Uint8List.fromList(
+          [0, 0, code ~/ 100, code % 100, ...utf8.encode(reason)]));
 
   Uint8List _valueFor(Uint8List txid) {
     final x = _xorAddress;
@@ -136,7 +137,8 @@ class StunPacket {
     final type = d.getUint16(0);
     final len = d.getUint16(2);
     if (len % 4 != 0 || 20 + len > b.length) return null;
-    final method = (type & 0x000f) | ((type & 0x00e0) >> 1) | ((type & 0x3e00) >> 2);
+    final method =
+        (type & 0x000f) | ((type & 0x00e0) >> 1) | ((type & 0x3e00) >> 2);
     final cls = ((type & 0x0100) >> 7) | ((type & 0x0010) >> 4);
     final attrs = <StunAttr>[];
     var o = 20;
@@ -167,8 +169,11 @@ class StunPacket {
     }
     if (fingerprint) {
       final forCrc = _withHeader(body.toBytes(), 8);
-      _writeAttr(body, StunAttr.fingerprint,
-          Uint8List(4)..buffer.asByteData().setUint32(0, _crc32(forCrc) ^ 0x5354554e));
+      _writeAttr(
+          body,
+          StunAttr.fingerprint,
+          Uint8List(4)
+            ..buffer.asByteData().setUint32(0, _crc32(forCrc) ^ 0x5354554e));
       msg = _withHeader(body.toBytes(), 0);
     }
     return msg;
@@ -253,7 +258,8 @@ class StunPacket {
 
 /// Long-term credential key: MD5(username ":" realm ":" password).
 Uint8List turnLongTermKey(String username, String realm, String password) =>
-    Uint8List.fromList(md5.convert(utf8.encode('$username:$realm:$password')).bytes);
+    Uint8List.fromList(
+        md5.convert(utf8.encode('$username:$realm:$password')).bytes);
 
 /// Encode a ChannelData message (RFC 8656 §12.4).
 Uint8List encodeChannelData(int channel, List<int> data) {
