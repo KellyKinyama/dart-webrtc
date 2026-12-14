@@ -29,7 +29,6 @@ import 'dart:typed_data';
 
 import 'package:args/args.dart';
 import 'package:pure_dart_webrtc/h264.dart';
-import 'package:pure_dart_webrtc/signal/sdp_v2.dart' as sdpv2;
 import 'package:pure_dart_webrtc/webrtc/webrtc.dart';
 import 'package:pure_dart_webrtc_rtsp_camera_to_webrtc_example/rtsp_pure.dart';
 
@@ -323,13 +322,14 @@ Future<void> _handleViewer({
     defaultVideoCodecs: [H264Codec(profileLevelId: profileLevelId)],
   ));
   final txs = <RTCRtpTransceiver>[];
-  final ssrcs = <int>[];
   for (var i = 0; i < cams.length; i++) {
+    // The msid stream id is what the browser exposes as
+    // `ontrack` e.streams[0].id, which the page maps to a tile.
     txs.add(pc.addTransceiver(
       trackOrKind: MediaKind.video,
       direction: RTCRtpTransceiverDirection.sendonly,
+      streams: [MediaStream(id: cams[i].name)],
     ));
-    ssrcs.add(Random.secure().nextInt(0xFFFFFFFE) + 1);
   }
   await pc.bind(ip, port, announceAddress: ip);
 
@@ -347,7 +347,7 @@ Future<void> _handleViewer({
   };
 
   final offer = await pc.createOffer();
-  final sdp = _addPerCameraSsrcs(offer.sdp, cams, ssrcs);
+  final sdp = offer.sdp;
   await pc.setLocalDescription(RTCSessionDescription(RTCSdpType.offer, sdp));
   ws.add(jsonEncode({
     'type': 'offer',
@@ -360,7 +360,7 @@ Future<void> _handleViewer({
     if (state == RTCPeerConnectionState.connected && subs.isEmpty) {
       for (var i = 0; i < cams.length; i++) {
         final tx = txs[i];
-        final ssrc = ssrcs[i];
+        final ssrc = tx.sender.ssrc;
         final hub = hubs[i];
         var pt = 102;
         for (final c in tx.codecs) {
@@ -372,7 +372,8 @@ Future<void> _handleViewer({
         var seq = Random.secure().nextInt(0x10000);
         final tsBase = Random.secure().nextInt(0x80000000);
         var n = 0;
-        subs.add(hub.subscribe().listen((au) async {
+        var sendChain = Future<void>.value();
+        subs.add(hub.subscribe().listen((au) {
           final ts = (tsBase + n * 3000) & 0xffffffff;
           n++;
           final pkts = packetizeH264AccessUnit(
@@ -383,9 +384,18 @@ Future<void> _handleViewer({
             payloadType: pt,
           );
           seq = (seq + pkts.length) & 0xffff;
-          for (final p in pkts) {
-            await tx.sender.send(p.rawData);
-          }
+          // Chain sends so packets reach SRTP in sequence order; interleaved
+          // AUs make the SRTP sender think seq wrapped and bump its ROC,
+          // after which the browser rejects every packet.
+          sendChain = sendChain.then((_) async {
+            try {
+              for (final p in pkts) {
+                await tx.sender.send(p.rawData);
+              }
+            } catch (e) {
+              stderr.writeln('[webrtc/${cams[i].name}] send failed: $e');
+            }
+          });
         }));
       }
     } else if (state == RTCPeerConnectionState.failed ||
@@ -398,7 +408,10 @@ Future<void> _handleViewer({
     }
   };
 
-  ws.listen((raw) async {
+  // Process signalling messages strictly in order: browser ICE candidates
+  // can arrive while setRemoteDescription(answer) is still in flight.
+  var pending = Future<void>.value();
+  Future<void> handle(Object? raw) async {
     try {
       final msg = jsonDecode(raw as String) as Map<String, dynamic>;
       switch (msg['type']) {
@@ -419,33 +432,16 @@ Future<void> _handleViewer({
     } catch (e) {
       stderr.writeln('[ws] $e');
     }
+  }
+
+  ws.listen((raw) {
+    pending = pending.then((_) => handle(raw));
   }, onDone: () {
     for (final s in subs) {
       s.cancel();
     }
     pc.close();
   });
-}
-
-String _addPerCameraSsrcs(String sdp, List<_Cam> cams, List<int> ssrcs) {
-  final session = sdpv2.parseSdp(sdp);
-  var idx = 0;
-  for (final m in session.mediaList) {
-    if ((m['type'] as String?) != 'video') continue;
-    if (idx >= cams.length) break;
-    final cam = cams[idx];
-    final ssrc = ssrcs[idx];
-    idx++;
-    final list = (m['ssrcs'] as List?) ?? <Map<String, dynamic>>[];
-    list.add({'id': ssrc, 'attribute': 'cname', 'value': 'nvr-${cam.name}'});
-    list.add({
-      'id': ssrc,
-      'attribute': 'msid',
-      'value': '${cam.name} ${cam.name}-video',
-    });
-    m['ssrcs'] = list;
-  }
-  return sdpv2.writeSdp(session);
 }
 
 String _renderHtml(List<_Cam> cams) {
@@ -499,10 +495,13 @@ async function loadRecordings(){
 }
 document.getElementById('refresh').onclick=loadRecordings;
 loadRecordings();
+let session=null;
 document.getElementById('go').onclick=async()=>{
+  if(session){session.ws.close();session.pc.close();}
   const ws=new WebSocket(`ws://${location.host}/ws`);
-  await new Promise(r=>ws.onopen=r);
   const pc=new RTCPeerConnection();
+  session={ws,pc};
+  await new Promise(r=>ws.onopen=r);
   pc.ontrack=e=>{const v=document.getElementById('v-'+e.streams[0].id);if(v)v.srcObject=e.streams[0]};
   pc.oniceconnectionstatechange=()=>log('ice:',pc.iceConnectionState);
   pc.onicecandidate=e=>{if(!e.candidate)return ws.send(JSON.stringify({type:'candidate',candidate:null}));ws.send(JSON.stringify({type:'candidate',candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}))};

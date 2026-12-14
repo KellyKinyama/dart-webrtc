@@ -826,7 +826,8 @@ Future<void> _handleViewer(
         }
       }
       var auCounter = 0;
-      sub = hub.subscribe().listen((au) async {
+      var sendChain = Future<void>.value();
+      sub = hub.subscribe().listen((au) {
         // Use a synthetic 90 kHz clock: 3000 ticks per AU is roughly
         // 30 fps. We don't have wall-clock timestamps from the camera
         // here — the per-AU delta keeps the browser's jitter buffer
@@ -842,9 +843,18 @@ Future<void> _handleViewer(
           payloadType: pt,
         );
         seq = (seq + pkts.length) & 0xffff;
-        for (final p in pkts) {
-          await tx.sender.send(p.rawData);
-        }
+        // Chain sends so packets reach SRTP in sequence order; interleaved
+        // AUs make the SRTP sender think seq wrapped and bump its ROC,
+        // after which the browser rejects every packet.
+        sendChain = sendChain.then((_) async {
+          try {
+            for (final p in pkts) {
+              await tx.sender.send(p.rawData);
+            }
+          } catch (e) {
+            stderr.writeln('[webrtc] send on $port failed: $e');
+          }
+        });
       });
     } else if (state == RTCPeerConnectionState.failed ||
         state == RTCPeerConnectionState.closed ||
@@ -854,7 +864,10 @@ Future<void> _handleViewer(
     }
   };
 
-  ws.listen((raw) async {
+  // Process signalling messages strictly in order: browser ICE candidates
+  // can arrive while setRemoteDescription(answer) is still in flight.
+  var pending = Future<void>.value();
+  Future<void> handle(Object? raw) async {
     try {
       final msg = jsonDecode(raw as String) as Map<String, dynamic>;
       switch (msg['type']) {
@@ -876,6 +889,10 @@ Future<void> _handleViewer(
     } catch (e, st) {
       stderr.writeln('[webrtc] WS error: $e\n$st');
     }
+  }
+
+  ws.listen((raw) {
+    pending = pending.then((_) => handle(raw));
   }, onDone: () async {
     sub?.cancel();
     pc.close();
@@ -914,10 +931,13 @@ const _demoHtml = r'''
 const log = (...a) => {
   document.getElementById('log').textContent += a.join(' ') + '\n';
 };
+let session = null;
 document.getElementById('go').onclick = async () => {
+  if (session) { session.ws.close(); session.pc.close(); }
   const ws = new WebSocket(`ws://${location.host}/ws`);
-  await new Promise(r => ws.onopen = r);
   const pc = new RTCPeerConnection();
+  session = {ws, pc};
+  await new Promise(r => ws.onopen = r);
   pc.addTransceiver('video', {direction:'recvonly'});
   pc.ontrack = (e) => {
     document.getElementById('v').srcObject = e.streams[0] ||

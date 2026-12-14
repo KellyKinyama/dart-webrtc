@@ -1,0 +1,27 @@
+# MediaMTX config that turns a local webcam into an RTSP "camera" for
+# rtsp_camera_to_webrtc / multicam_pure_to_webrtc.
+#
+#   mediamtx mediamtx.yml
+#   -> rtsp://127.0.0.1:8554/webcam
+#
+# FFmpeg is started on demand when the first RTSP client connects and
+# stopped 10 s after the last one leaves. List webcam names with:
+#   ffmpeg -list_devices true -f dshow -i dummy
+
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+moq: no
+
+paths:
+  webcam:
+    runOnDemand: >-
+      ffmpeg -hide_banner -loglevel warning
+      -f dshow -rtbufsize 100M -video_size 1280x720 -framerate 30
+      -i video="HP 5MP Camera"
+      -c:v libx264 -preset ultrafast -tune zerolatency
+      -profile:v baseline -level 3.1 -pix_fmt yuv420p -g 30 -bf 0
+      -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:$RTSP_PORT/$MTX_PATH
+    runOnDemandRestart: yes
+    runOnDemandCloseAfter: 10s

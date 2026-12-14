@@ -8,12 +8,15 @@ H.264 is forwarded end-to-end with **zero transcoding**. The browser
 receives the camera's exact NAL units, just re-packetized into WebRTC
 SRTP.
 
+Engineering notes (architecture, change log, troubleshooting): [docs/](docs/README.md).
+
 ## Binaries
 
 | Binary | Cameras | Use when |
 |---|---|---|
 | [bin/multicam_pure_to_webrtc.dart](bin/multicam_pure_to_webrtc.dart) | N | You want a grid of cameras in one tab |
 | [bin/rtsp_camera_to_webrtc.dart](bin/rtsp_camera_to_webrtc.dart)     | 1 | One camera, simplest setup |
+| [bin/webcam_rtsp_server.dart](bin/webcam_rtsp_server.dart)           | — | RTSP server for the local webcam (source for the two above) |
 
 ---
 
@@ -54,6 +57,42 @@ between them). Fix the network first; the Dart code cannot help.
 
 Use `subtype=1` / `Channels/102` / `h264Preview_01_sub` to request the
 sub-stream (lower resolution, lighter load).
+
+---
+
+## No IP camera? Use your webcam
+
+[bin/webcam_rtsp_server.dart](bin/webcam_rtsp_server.dart) turns the local
+webcam into an H.264 RTSP camera in Dart — no MediaMTX or FFmpeg:
+
+- capture + H.264 Baseline encode: `dart_usermedia` (Media Foundation; Windows),
+  in a separate isolate because capture/encode calls block
+- RTSP/1.0 server (TCP-interleaved + UDP): `dart_rtsp` (`lib/server/`)
+
+Requires sibling checkouts `../../../dart-usermedia` (with its
+`native/usermedia_ffi/build/usermedia_ffi.dll` built) and `../../../dart-rtsp`.
+
+```powershell
+dart run bin\webcam_rtsp_server.dart                                   # terminal 1
+dart run bin\rtsp_camera_to_webrtc.dart rtsp://127.0.0.1:8554/webcam   # terminal 2
+```
+
+Open `http://127.0.0.1:8080/` and click **Watch camera**.
+
+Options: `--port` (8554), `--address` (0.0.0.0), `--width`/`--height`
+(requested capture size, 1280x720), `--fps` (30), `--bitrate` (2000000),
+`--usermedia-lib` (explicit DLL path). The encoder emits an IDR every ~2 s.
+
+### Alternative: MediaMTX + FFmpeg
+
+[mediamtx.yml](mediamtx.yml) does the same with external tools; FFmpeg is
+started on demand and encodes Constrained Baseline (matches `42e01f`).
+
+```powershell
+winget install bluenviron.mediamtx Gyan.FFmpeg
+ffmpeg -list_devices true -f dshow -i dummy   # edit the device name in mediamtx.yml
+mediamtx mediamtx.yml
+```
 
 ---
 

@@ -32,6 +32,23 @@ Open `http://192.168.56.1:8080/`:
 - click **Connect live** to start the WebRTC viewer (one tile per camera),
 - expand **recordings** under any tile to download `.h264` segments.
 
+### Local webcam as a camera
+
+No IP camera? Serve the laptop webcam with the pure-Dart RTSP server from
+the sibling example, then record it:
+
+```powershell
+# terminal 1 — wait for "Webcam available at ..."
+cd ..\rtsp_camera_to_webrtc; dart run bin\webcam_rtsp_server.dart
+# terminal 2
+cd ..\nvr_lite
+dart run bin\nvr_lite.dart --cam Webcam=rtsp://127.0.0.1:8554/webcam
+```
+
+See [../rtsp_camera_to_webrtc/docs/](../rtsp_camera_to_webrtc/docs/README.md)
+for the pipeline and troubleshooting (e.g. use `--ip <LAN IP>` if the
+browser stalls at `ice: checking`).
+
 ## Flags
 
 | Flag | Default | Meaning |

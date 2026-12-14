@@ -11,6 +11,10 @@ environment:
 dependencies:
   pure_dart_webrtc:
     path: ../../
+  dart_rtsp:
+    path: ../../../dart-rtsp
+  dart_usermedia:
+    path: ../../../dart-usermedia
   args: ^2.7.0
 
 dev_dependencies:

@@ -137,6 +137,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.9.0"
+  dart_rtsp:
+    dependency: "direct main"
+    description:
+      path: "../../../dart-rtsp"
+      relative: true
+    source: path
+    version: "1.0.0"
   dart_style:
     dependency: transitive
     description:
@@ -145,6 +152,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.1.9"
+  dart_usermedia:
+    dependency: "direct main"
+    description:
+      path: "../../../dart-usermedia"
+      relative: true
+    source: path
+    version: "1.0.0"
   dotenv:
     dependency: transitive
     description:
@@ -375,7 +389,7 @@ packages:
       path: "../.."
       relative: true
     source: path
-    version: "1.0.2"
+    version: "1.1.0"
   quiver:
     dependency: transitive
     description:
@@ -561,4 +575,4 @@ packages:
     source: hosted
     version: "2.2.4"
 sdks:
-  dart: ">=3.11.0 <4.0.0"
+  dart: ">=3.13.4 <4.0.0"
