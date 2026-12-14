@@ -1,5 +1,29 @@
 ## Unreleased
 
+- DTLS application data both ways (W16), as protocols run over DTLS need
+  (TURN over DTLS, RFC 7350): `DtlsSession.sendApplicationData` sends
+  from the server side (sends kept in order); `DtlsClient.onApplicationData`
+  delivers what the server sends once the handshake is done, decrypted, in
+  arrival order (records failing authentication, and encrypted records that
+  aren't application data, are dropped). `DtlsClient.serverCertificate`
+  (DER) for the caller to pin - the client checks nothing itself.
+  `EcdsaCert.fromPem` loads a P-256 certificate and key (SEC1 or PKCS#8).
+  `DtlsClient` binds IPv6 for an IPv6 server.
+- `DtlsServer`: datagrams the socket refuses (Windows refuses most
+  back-to-back sends) are retried, not lost - a burst of records, a flight
+  or application data, used to lose all but the first few.
+- DTLS application data both ways (W16), as protocols run over DTLS need
+  (TURN over DTLS, RFC 7350): `DtlsSession.sendApplicationData` sends
+  from the server side (sends kept in order); `DtlsClient.onApplicationData`
+  delivers what the server sends once the handshake is done, decrypted, in
+  arrival order (records failing authentication, and encrypted records that
+  aren't application data, are dropped). `DtlsClient.serverCertificate`
+  (DER) for the caller to pin - the client checks nothing itself.
+  `EcdsaCert.fromPem` loads a P-256 certificate and key (SEC1 or PKCS#8).
+  `DtlsClient` binds IPv6 for an IPv6 server.
+- `DtlsServer`: datagrams the socket refuses (Windows refuses most
+  back-to-back sends) are retried, not lost - a burst of records, a flight
+  or application data, used to lose all but the first few.
 - DTLS server: a retransmitted first ClientHello (browsers resend after
   50 ms when the HelloVerifyRequest is slow) no longer restarts the
   handshake: it gets the same HelloVerifyRequest before the cookie comes

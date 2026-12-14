@@ -172,6 +172,27 @@ class DtlsClient {
   /// shared with an [SRTPClient]).
   void Function(Datagram datagram)? onApplicationDatagram;
 
+  /// Fired, in arrival order, for each application_data record the server
+  /// sends once the handshake is done (decrypted; a record that fails
+  /// authentication is dropped).
+  void Function(Uint8List data)? onApplicationData;
+
+  /// The server's certificate (DER, the first of its chain) once the
+  /// handshake is done: nothing here checks it, so a caller that needs to
+  /// know whom it talks to compares it, or its fingerprint, with what it
+  /// expects.
+  Uint8List? get serverCertificate {
+    final m = _recv[_hsTypeCertificate];
+    // Handshake header (12), certificate_list length (3), first length (3).
+    if (m == null || m.length < 18) return null;
+    final n = (m[15] << 16) | (m[16] << 8) | m[17];
+    if (18 + n > m.length) return null;
+    return Uint8List.fromList(m.sublist(18, 18 + n));
+  }
+
+  bool _established = false;
+  Future<void> _receiving = Future.value();
+
   /// [certificate] authenticates the client when the server asks (a
   /// self-signed one is made otherwise); [srtpProfiles] go in `use_srtp`.
   DtlsClient(
@@ -209,6 +230,7 @@ class DtlsClient {
     }
     try {
       await _runHandshake();
+      _startApplicationReceive();
       _handshakeDone.complete();
     } catch (e, st) {
       // Surface the failure to anyone awaiting [done] AND propagate to
@@ -227,7 +249,11 @@ class DtlsClient {
   }
 
   Future<void> _runHandshake() async {
-    _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    _socket = await RawDatagramSocket.bind(
+        serverAddress.type == InternetAddressType.IPv6
+            ? InternetAddress.anyIPv6
+            : InternetAddress.anyIPv4,
+        0);
     // Bump the receive buffer to absorb bursts of fragmented handshake
     // records on loopback. Best-effort across platforms.
     _trySetRcvBuf(_socket, 1 << 20);
@@ -686,6 +712,10 @@ class DtlsClient {
         onApplicationDatagram?.call(dg);
         continue;
       }
+      if (_established) {
+        _queueApplicationDatagram(Uint8List.fromList(dg.data));
+        continue;
+      }
       _incoming.add(dg.data);
     }
     final w = _waitForData;
@@ -693,6 +723,52 @@ class DtlsClient {
       _waitForData = null;
       w.complete();
     }
+  }
+
+  // Past the handshake, DTLS records are the server's application data.
+  // What arrived along with its Finished is taken first.
+  void _startApplicationReceive() {
+    _established = true;
+    final frames = List.of(_frames);
+    _frames.clear();
+    for (final f in frames) {
+      _queueApplicationRecord(f.contentType, f.epoch, f.record);
+    }
+    final pending = List.of(_incoming);
+    _incoming.clear();
+    for (final d in pending) {
+      _queueApplicationDatagram(Uint8List.fromList(d));
+    }
+  }
+
+  void _queueApplicationDatagram(Uint8List dg) {
+    var o = 0;
+    while (o + 13 <= dg.length) {
+      final ct = dg[o];
+      final epoch = (dg[o + 3] << 8) | dg[o + 4];
+      final end = o + 13 + ((dg[o + 11] << 8) | dg[o + 12]);
+      if (end > dg.length) return;
+      _queueApplicationRecord(ct, epoch, Uint8List.sublistView(dg, o, end));
+      o = end;
+    }
+  }
+
+  // Decrypted one at a time (decryption is asynchronous), so delivery
+  // keeps arrival order.
+  void _queueApplicationRecord(int ct, int epoch, Uint8List record) {
+    // A retransmitted handshake record, an alert: nothing for the caller.
+    if (ct != _ctApplicationData || epoch == 0) return;
+    _receiving = _receiving.then((_) async {
+      if (_closed) return;
+      Uint8List? plain;
+      try {
+        plain = await _gcm!.decrypt(record);
+      } catch (_) {
+        return;
+      }
+      if (plain == null || _closed) return;
+      onApplicationData?.call(Uint8List.sublistView(plain, 13));
+    });
   }
 
   static bool _looksLikeDtls(List<int> b) {

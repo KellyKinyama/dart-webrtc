@@ -101,6 +101,22 @@ class DtlsSession {
 
   HandshakeContext get context => _ctx;
 
+  /// Sends from [sendApplicationData], one after another: encryption is
+  /// asynchronous, and records would otherwise leave out of order.
+  Future<void> _sending = Future.value();
+
+  /// Encrypts [data] as one application_data record and sends it. Throws a
+  /// [StateError] before the handshake is done.
+  Future<void> sendApplicationData(Uint8List data) {
+    if (!isConnected) {
+      throw StateError('DTLS handshake not complete');
+    }
+    final copy = Uint8List.fromList(data);
+    return _sending = _sending
+        .then((_) => _writer.send(ApplicationData(copy)))
+        .catchError((Object e, StackTrace st) => onError?.call(e, st));
+  }
+
   bool get isConnected => _ctx.dTLSState == DTLSState.DTLSStateConnected;
 
   /// True once the session has aborted (alert received, transition error,

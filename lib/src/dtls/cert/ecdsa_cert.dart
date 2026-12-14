@@ -41,9 +41,26 @@ class EcdsaCert {
   EcdsaCert(
       {required this.privateKey, required this.publickKey, required this.cert});
 
-  // factory EcdsaCert.fromPem({required String certPem, required String publickKeyPem, required String privateKeyPem}){
-
-  // }
+  /// A P-256 certificate (PEM) and its private key (PEM: SEC1 "EC PRIVATE
+  /// KEY" or PKCS#8 "PRIVATE KEY"), the only kind this DTLS stack signs
+  /// with. Throws [ArgumentError] for a key of another curve.
+  factory EcdsaCert.fromPem({required String certPem, required String keyPem}) {
+    final priv = keyPem.contains('BEGIN EC PRIVATE KEY')
+        ? CryptoUtils.ecPrivateKeyFromPem(keyPem)
+        : CryptoUtils.ecPrivateKeyFromDerBytes(
+            CryptoUtils.getBytesFromPEMString(keyPem),
+            pkcs8: true);
+    final curve = priv.parameters?.domainName;
+    if (curve != 'prime256v1') {
+      throw ArgumentError('only P-256 (prime256v1) keys are supported, '
+          'not $curve');
+    }
+    final q = priv.parameters!.G * priv.d!;
+    return EcdsaCert(
+        privateKey: _encodeECPrivateKeyToRaw(priv),
+        publickKey: _encodeECPublicKeyToRaw(ECPublicKey(q, priv.parameters)),
+        cert: decodePemToDer(certPem.trim()));
+  }
 
   // factory EcdsaCert.fromConstPem(){
   //   X509Utils.

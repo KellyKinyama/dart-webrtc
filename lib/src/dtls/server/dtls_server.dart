@@ -91,6 +91,8 @@ class DtlsServer {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _unsentTimer?.cancel();
+    _unsent.clear();
     await _sub.cancel();
     _socket.close();
   }
@@ -107,10 +109,33 @@ class DtlsServer {
     unawaited(session.handleDatagram(Uint8List.fromList(dg.data)));
   }
 
+  // Datagrams the socket didn't take yet. Windows refuses most back-to-back
+  // sends (send returns 0, nothing is sent): a burst of records - a flight,
+  // or application data - lost all but the first few.
+  final List<(List<int>, InternetAddress, int)> _unsent = [];
+  Timer? _unsentTimer;
+
+  void _send(List<int> bytes, InternetAddress addr, int port) {
+    _unsent.add((bytes, addr, port));
+    if (_unsent.length == 1) _flushUnsent();
+  }
+
+  void _flushUnsent() {
+    _unsentTimer = null;
+    while (_unsent.isNotEmpty && !_closed) {
+      final (b, a, p) = _unsent.first;
+      if (_socket.send(b, a, p) == 0) {
+        _unsentTimer = Timer(const Duration(milliseconds: 2), _flushUnsent);
+        return;
+      }
+      _unsent.removeAt(0);
+    }
+  }
+
   DtlsSession _createSession(InternetAddress remoteAddr, int remotePort) {
     final session = DtlsSession(
       serverCert: _cert,
-      sendRaw: (bytes) => _socket.send(bytes, remoteAddr, remotePort),
+      sendRaw: (bytes) => _send(bytes, remoteAddr, remotePort),
       maxHandshakeFragmentLength: _maxHandshakeFragmentLength,
     );
     onSession?.call(session, remoteAddr, remotePort);
