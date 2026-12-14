@@ -1,5 +1,12 @@
 ## Unreleased
 
+- DTLS server: a retransmitted first ClientHello (browsers resend after
+  50 ms when the HelloVerifyRequest is slow) no longer restarts the
+  handshake: it gets the same HelloVerifyRequest before the cookie comes
+  back and is ignored after. It used to send a fresh HelloVerifyRequest
+  to a client already past it (Chrome aborts: unexpected_message) and
+  put the stale ClientHello in the transcript (keys mismatch). Ignored
+  ClientHellos leave the transcript alone.
 - TURN over TCP and TLS: `TurnServer.serve(connections)` takes a
   `ServerSocket` or `SecureServerSocket`; STUN and ChannelData framed on
   the stream (RFC 8656 §12.5, ChannelData padded to 4 bytes); an allocation

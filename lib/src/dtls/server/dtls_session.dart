@@ -16,7 +16,7 @@ import '../handshake/change_cipher_spec.dart';
 import '../handshake/client_hello.dart';
 import '../handshake/client_key_exchange.dart';
 import '../handshake/finished.dart';
-import '../handshake/handshake.dart' show ContentType;
+import '../handshake/handshake.dart' show ContentType, HandshakeType;
 import '../handshake/handshake_context.dart';
 import '../handshake/tls_random.dart';
 import '../key_exchange_algorithm.dart';
@@ -93,8 +93,9 @@ class DtlsSession {
   /// The `use_srtp` profile chosen, `null` when none was.
   int? get srtpProfile => _ctx.srtpProtectionProfile;
 
-  /// Our flights 4 and 6, kept so a client that retransmits its own
+  /// Our flights 2, 4 and 6, kept so a client that retransmits its own
   /// flight (ours was lost) gets them again.
+  List<(ContentType, Uint8List, int)> _flight2 = const [];
   List<(ContentType, Uint8List, int)> _flight4 = const [];
   List<(ContentType, Uint8List, int)> _flight6 = const [];
 
@@ -165,6 +166,10 @@ class DtlsSession {
         }
 
         DecodeDtlsMessageResult? decoded;
+        // Decoding records a ClientHello in the transcript; one the session
+        // ignores (a stale retransmission) must leave the real one there.
+        final helloBefore =
+            _ctx.HandshakeMessagesReceived[HandshakeType.client_hello];
         try {
           decoded = await DecodeDtlsMessageResult.decode(
             _ctx,
@@ -197,6 +202,13 @@ class DtlsSession {
         }
         recordIdx++;
 
+        final message = decoded.message;
+        if (message is ClientHello &&
+            helloBefore != null &&
+            _ignoresHello(message)) {
+          _ctx.HandshakeMessagesReceived[HandshakeType.client_hello] =
+              helloBefore;
+        }
         await _dispatch(decoded);
       }
       if (_verbose) {
@@ -323,6 +335,14 @@ class DtlsSession {
     _clientVerified = true;
   }
 
+  /// [message] starts nothing: the handshake is past the point it belongs
+  /// to (see [_onClientHello]).
+  bool _ignoresHello(ClientHello message) =>
+      isConnected ||
+      _flight6Sent ||
+      _ctx.flight == Flight.Flight4 ||
+      (_ctx.flight != Flight.Flight0 && message.cookie.isEmpty);
+
   Future<void> _onClientHello(ClientHello message) async {
     // Renegotiation is not supported. A ClientHello after the handshake
     // completed (or after we've already sent our flight 6) is either a
@@ -337,19 +357,33 @@ class DtlsSession {
       return;
     }
 
+    if (_ctx.flight != Flight.Flight0 && message.cookie.isEmpty) {
+      // The client's first ClientHello again: our HelloVerifyRequest was
+      // slow or lost (browsers retransmit after 50 ms). Before the cookie
+      // comes back, the same HelloVerifyRequest again (a new one would
+      // move its message_seq and cookie); after, a stale copy: ignored.
+      // Starting over would send a HelloVerifyRequest to a client already
+      // past it (it aborts: unexpected_message) and overwrite its random.
+      if (_ctx.flight == Flight.Flight2) await _writer.resend(_flight2);
+      return;
+    }
+
     _ctx.session_id = Uint8List.fromList(message.session_id);
     _ctx.compression_methods = message.compression_methods;
     _ctx.extensions = message.extensions;
     _ctx.extensionsData = message.extensionsData!;
 
-    if (_ctx.flight == Flight.Flight0 || message.cookie.isEmpty) {
+    if (_ctx.flight == Flight.Flight0) {
       // First ClientHello (no cookie yet) — reply with HelloVerifyRequest.
       _ctx.dTLSState = DTLSState.DTLSStateConnecting;
       _ctx.protocolVersion = message.client_version;
       _ctx.cookie = generateDtlsCookie();
       _ctx.clientRandom = message.random;
       _ctx.flight = Flight.Flight2;
+      _writer.recording = [];
       await _writer.send(HandshakeBuilders.helloVerifyRequest(_ctx));
+      _flight2 = _writer.recording!;
+      _writer.recording = null;
       return;
     }
 
@@ -389,8 +423,8 @@ class DtlsSession {
     _ctx.flight = Flight.Flight4;
 
     _writer.recording = [];
-    await _writer.send(
-        HandshakeBuilders.serverHello(_ctx, srtpProfiles: srtpProfiles));
+    await _writer
+        .send(HandshakeBuilders.serverHello(_ctx, srtpProfiles: srtpProfiles));
     await _writer.send(HandshakeBuilders.certificate(_serverCert));
     await _writer.send(HandshakeBuilders.serverKeyExchange(_ctx));
     if (requestClientCertificate) {
