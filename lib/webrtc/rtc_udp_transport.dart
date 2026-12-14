@@ -13,13 +13,14 @@ import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/src/dtls/dtls_message.dart' as dtls;
 import 'package:pure_dart_webrtc/src/dtls/server/dtls_session.dart';
-import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart'
-    show EcdsaCert;
+import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart' show EcdsaCert;
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
 import 'package:pure_dart_webrtc/src/rtp/packet.dart' as rtp;
 import 'package:pure_dart_webrtc/src/srtp/srtp_context.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_manager.dart';
 import 'package:pure_dart_webrtc/src/stun/stun_server.dart' as stun;
+
+import 'udp_send_queue.dart';
 
 /// When true, prints a line for every STUN / DTLS / SRTP packet that
 /// crosses the socket. Off by default (very noisy under media). Enable by
@@ -147,17 +148,27 @@ class RtcUdpMux {
   final Map<String, RtcUdpTransport> _byUfrag = {};
   final Map<_PeerKey, RtcUdpTransport> _byAddr = {};
   bool _closed = false;
+  late final UdpSendQueue _out = UdpSendQueue(_socket);
 
   RtcUdpMux._(this._socket);
 
-  static Future<RtcUdpMux> bind(InternetAddress address, int port) async {
-    final mux = RtcUdpMux._(await RawDatagramSocket.bind(address, port));
+  /// [reuseAddress] false binds exclusively: on Linux the default lets a
+  /// second socket bind the same port and split its traffic.
+  static Future<RtcUdpMux> bind(InternetAddress address, int port,
+      {bool reuseAddress = true}) async {
+    final mux = RtcUdpMux._(await RawDatagramSocket.bind(address, port,
+        reuseAddress: reuseAddress));
     mux._sub = mux._socket.listen(mux._onEvent);
     return mux;
   }
 
   InternetAddress get address => _socket.address;
   int get port => _socket.port;
+
+  /// Outbound datagrams the socket refused and that are waiting, and those
+  /// dropped because too many waited.
+  int get sendQueued => _out.queued;
+  int get sendDropped => _out.dropped;
 
   /// A transport sending and receiving through this mux's socket.
   RtcUdpTransport createTransport({
@@ -169,7 +180,7 @@ class RtcUdpMux {
     if (_closed) throw StateError('RtcUdpMux is closed.');
     final t = RtcUdpTransport._(
         _socket, certificate, stunPassword, protectionProfile,
-        mux: this);
+        mux: this, out: _out);
     t._evictionTimer =
         Timer.periodic(const Duration(seconds: 5), (_) => t._evictStalePeers());
     _transports.add(t);
@@ -200,13 +211,21 @@ class RtcUdpMux {
       await t.close();
     }
     await _sub?.cancel();
+    _out.close();
     _socket.close();
   }
 
   void _onEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
-    final dg = _socket.receive();
-    if (dg == null) return;
+    // Everything the kernel holds, not one datagram per event: under load
+    // reading one at a time falls behind and the receive buffer overflows.
+    Datagram? dg;
+    while (!_closed && (dg = _socket.receive()) != null) {
+      _onDatagram(dg!);
+    }
+  }
+
+  void _onDatagram(Datagram dg) {
     final key = _PeerKey(dg.address.address, dg.port);
     final data = dg.data;
 
@@ -238,10 +257,12 @@ class RtcUdpMux {
     _byAddr[key]?._handleDatagram(dg);
   }
 }
+
 /// Single-socket UDP transport for a WebRTC server endpoint.
 class RtcUdpTransport {
   final RawDatagramSocket _socket;
   final EcdsaCert _certificate;
+
   /// ICE password used to validate inbound STUN binding requests. Changed
   /// by `RTCPeerConnection` on ICE restart.
   String stunPassword;
@@ -332,7 +353,12 @@ class RtcUdpTransport {
     this.stunPassword,
     this._protectionProfile, {
     RtcUdpMux? mux,
-  }) : _mux = mux;
+    UdpSendQueue? out,
+  })  : _mux = mux,
+        _out = out ?? UdpSendQueue(_socket);
+
+  // Shared with the mux when there is one.
+  final UdpSendQueue _out;
 
   /// Set when this transport shares an [RtcUdpMux] socket.
   final RtcUdpMux? _mux;
@@ -355,8 +381,10 @@ class RtcUdpTransport {
     required EcdsaCert certificate,
     required String stunPassword,
     ProtectionProfile protectionProfile = ProtectionProfile.aes_128_gcm,
+    bool reuseAddress = true,
   }) async {
-    final socket = await RawDatagramSocket.bind(address, port);
+    final socket =
+        await RawDatagramSocket.bind(address, port, reuseAddress: reuseAddress);
     final t =
         RtcUdpTransport._(socket, certificate, stunPassword, protectionProfile);
     t._sub = socket.listen(t._onSocketEvent);
@@ -371,7 +399,7 @@ class RtcUdpTransport {
   /// Send a raw datagram to [remote].
   void sendTo(Uint8List data, InternetAddress remote, int remotePort) {
     if (_closed) return;
-    _socket.send(data, remote, remotePort);
+    _out.send(data, remote, remotePort);
   }
 
   /// Send a STUN Binding Request to [serverHost]:[serverPort] from the
@@ -425,7 +453,7 @@ class RtcUdpTransport {
     final completer = Completer<stun.MappedAddress>();
     _pendingStunQueries[txKey] = completer;
     try {
-      _socket.send(request.encode(), serverHost, serverPort);
+      _out.send(request.encode(), serverHost, serverPort);
       final result = await completer.future.timeout(timeout);
       throttle.recordSuccess();
       _srflxCache[serverKey] =
@@ -499,6 +527,7 @@ class RtcUdpTransport {
     _peers.clear();
     final mux = _mux;
     if (mux == null) {
+      _out.close();
       _socket.close();
     } else {
       mux._unregister(this);
@@ -540,9 +569,10 @@ class RtcUdpTransport {
 
   void _onSocketEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
-    final dg = _socket.receive();
-    if (dg == null) return;
-    _handleDatagram(dg);
+    Datagram? dg;
+    while (!_closed && (dg = _socket.receive()) != null) {
+      _handleDatagram(dg!);
+    }
   }
 
   /// Process one inbound datagram (from the own socket or, for a
@@ -737,7 +767,7 @@ class RtcUdpTransport {
               '${bytes.length}B to ${addr.address}:$port '
               '(ct=${bytes.isNotEmpty ? bytes[0] : -1})');
         }
-        _socket.send(bytes, addr, port);
+        _out.send(bytes, addr, port);
       },
     );
     final peer = RtcPeerTransport(
