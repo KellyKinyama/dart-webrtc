@@ -216,10 +216,10 @@ In your browser, click create answer
 
 #### RTP / RTCP
 - [x] RFC 3550 RTP base + header extensions (audio level, playout delay, abs-send-time, TWCC)
-- [x] Payload formats: VP8, VP9, Opus, PCMA, PCMU
-- [x] RTX (RFC 4588), RED scaffolding
+- [x] Payload formats (`package:pure_dart_webrtc/rtp_codecs.dart`): VP8, VP9, AV1, H.264, H.265 (RFC 7798), Opus, AAC (RFC 3640 AAC-hbr), PCMA/PCMU and G.722 (RFC 3551)
+- [x] RTX (RFC 4588), RED (RFC 2198), DTMF telephone-event (RFC 4733)
 - [x] RTCP: SR/RR, NACK, PLI, FIR, REMB, TWCC
-- [ ] H264, AV1, SVC
+- [ ] SVC
 
 #### SDP / PeerConnection
 - [x] SDP parsing + generation, m-line reuse

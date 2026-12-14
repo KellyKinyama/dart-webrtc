@@ -6,3 +6,11 @@ webrtc-nuts-and-bolts (https://github.com/adalkiran/webrtc-nuts-and-bolts).
 That material remains under its original licence and copyright, not the
 MIT licence in LICENSE, which covers the Dart source code written for this
 project. See the upstream repository for its licence terms.
+
+The RTP payload formats for G.711/G.722, AAC, H.265, DTMF (RFC 4733) and
+RED (RFC 2198) in lib/src/codecs/rtp_payload/ (g711_g722.dart, aac.dart,
+h265.dart, dtmf.dart, red.dart) are ported from rtp-packet
+(https://github.com/colocohen/rtp-packet), Copyright colocohen, licensed
+under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). Those files carry a notice
+saying so; the ports are modified from the JavaScript originals.
