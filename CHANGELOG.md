@@ -8,7 +8,8 @@
   aren't application data, are dropped). `DtlsClient.serverCertificate`
   (DER) for the caller to pin - the client checks nothing itself.
   `EcdsaCert.fromPem` loads a P-256 certificate and key (SEC1 or PKCS#8).
-  `DtlsClient` binds IPv6 for an IPv6 server.
+  `DtlsClient` binds IPv6 for an IPv6 server. `package:pure_dart_webrtc/dtls.dart`
+  exports the DTLS client, server, session and certificates.
 - `DtlsServer`: datagrams the socket refuses (Windows refuses most
   back-to-back sends) are retried, not lost - a burst of records, a flight
   or application data, used to lose all but the first few.
@@ -20,7 +21,8 @@
   aren't application data, are dropped). `DtlsClient.serverCertificate`
   (DER) for the caller to pin - the client checks nothing itself.
   `EcdsaCert.fromPem` loads a P-256 certificate and key (SEC1 or PKCS#8).
-  `DtlsClient` binds IPv6 for an IPv6 server.
+  `DtlsClient` binds IPv6 for an IPv6 server. `package:pure_dart_webrtc/dtls.dart`
+  exports the DTLS client, server, session and certificates.
 - `DtlsServer`: datagrams the socket refuses (Windows refuses most
   back-to-back sends) are retried, not lost - a burst of records, a flight
   or application data, used to lose all but the first few.

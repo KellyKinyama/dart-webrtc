@@ -7,13 +7,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:basic_utils/basic_utils.dart';
-import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart';
-import 'package:pure_dart_webrtc/src/dtls/client/dtls_client.dart';
+import 'package:pure_dart_webrtc/dtls.dart';
+import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart' show decodePemToDer;
 import 'package:pure_dart_webrtc/src/dtls/handshake/handshake.dart'
     show ContentType, ProtocolVersion;
 import 'package:pure_dart_webrtc/src/dtls/record_layer_header.dart';
-import 'package:pure_dart_webrtc/src/dtls/server/dtls_server.dart';
-import 'package:pure_dart_webrtc/src/dtls/server/dtls_session.dart';
 import 'package:test/test.dart';
 
 Future<(DtlsServer, DtlsSession, DtlsClient)> connected(
