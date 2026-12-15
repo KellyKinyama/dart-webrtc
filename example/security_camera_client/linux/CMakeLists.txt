@@ -106,6 +106,20 @@ foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
     COMPONENT Runtime)
 endforeach(bundled_library)
 
+# dart_usermedia's native shim (camera, microphone, speaker). Its loader
+# looks next to the executable (bundle root, not lib/), so install it there.
+# Build it first with dart-usermedia/native/scripts/build-linux.sh.
+set(USERMEDIA_FFI_SO
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../dart-usermedia/native/usermedia_ffi/build/libusermedia_ffi.so")
+if(EXISTS "${USERMEDIA_FFI_SO}")
+  install(FILES "${USERMEDIA_FFI_SO}"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+else()
+  message(WARNING "libusermedia_ffi.so not found at ${USERMEDIA_FFI_SO}; "
+    "camera/microphone capture will not work.")
+endif()
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"

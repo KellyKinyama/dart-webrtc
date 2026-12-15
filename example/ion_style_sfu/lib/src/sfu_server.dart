@@ -579,7 +579,9 @@ Future<IonSfuServerHandle> runIonStyleSfuServer({
     }
 
     wire(ProcessSignal.sigint);
-    wire(ProcessSignal.sigterm);
+    // SIGTERM can't be watched on Windows; the failure arrives as an async
+    // stream error (not catchable by the try above) and kills the process.
+    if (!Platform.isWindows) wire(ProcessSignal.sigterm);
   }
 
   return handle;
@@ -975,9 +977,13 @@ class _IonPeerSession {
     this.enforcedUid,
   });
 
+  /// Messages are handled one at a time: a client's `offer` sent right
+  /// after `join` must not run while the join is still creating the shard.
+  Future<void> _inbox = Future.value();
+
   Future<void> run() async {
     ws.listen(
-      _onMessage,
+      (raw) => _inbox = _inbox.then((_) => _onMessage(raw)),
       onDone: _onClose,
       onError: (e) {
         if (!quiet) stderr.writeln('ws error: $e');

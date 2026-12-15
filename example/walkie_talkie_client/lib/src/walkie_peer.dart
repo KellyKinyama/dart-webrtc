@@ -1,50 +1,82 @@
 // Walkie-talkie peer — one Publisher + one Subscriber RTCPeerConnection
-// mirroring the ion-style SFU's split-PC topology, audio-only.
+// mirroring the ion-style SFU's split-PC topology, on the pure-Dart stack:
+//
+//   mic (dart_usermedia) → Opus (media_codecs) ─┐
+//   camera (optional)    → VP8  (media_codecs) ─┴→ publisher PC ──► SFU
+//   SFU ──► subscriber PC → Opus → speaker (dart_usermedia AudioPlayer)
+//                         → VP8  → decoder isolate → RGBA frames for the UI
+//
+// Both connections are the *active* ICE/DTLS side (turn_server's IceAgent):
+// the SFU is a pure-Dart, answer-only endpoint.
 
 import 'dart:async';
 
-import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:pure_dart_webrtc/signal/sdp_v2.dart'
+    show parseSdp, SdpSessionMap;
+import 'package:pure_dart_webrtc/webrtc/webrtc.dart';
+import 'package:pure_dart_webrtc_rtc_client/rtc_client.dart';
 
 import 'signaling.dart';
 
+/// One remote publisher (keyed by its SFU stream id).
 class RemoteSpeaker {
+  RemoteSpeaker(this.uid);
   final String uid;
-  final MediaStream stream;
-  RemoteSpeaker(this.uid, this.stream);
+
+  /// True while the SFU forwards video for this publisher.
+  bool hasVideo = false;
+
+  /// Decoded video frames (RGBA), while [hasVideo].
+  Stream<DecodedVideoFrame>? video;
+
+  /// Last time an audio packet arrived (talking indicator).
+  DateTime? lastAudioAt;
+
+  bool get talking =>
+      lastAudioAt != null &&
+      DateTime.now().difference(lastAudioAt!) <
+          const Duration(milliseconds: 400);
 }
 
 class WalkiePeer {
   final SignalingChannel signaling;
   final String uid;
   final String channelSid;
-  final List<Map<String, dynamic>> iceServers;
+
+  /// STUN / TURN URLs for the ICE agents.
+  final List<String> iceServers;
 
   RTCPeerConnection? _pub;
   RTCPeerConnection? _sub;
-  MediaStream? _local;
-  MediaStreamTrack? _micTrack;
-  MediaStreamTrack? _camTrack;
-  RTCRtpSender? _camSender;
+  MicrophoneCapture? _mic;
+  CameraCapture? _camera;
+  RTCRtpTransceiver? _camTx;
+  StreamSubscription<EncodedVideoFrame>? _camSub;
+  final _subs = <StreamSubscription<Object?>>[];
   bool _negotiating = false;
-
+  bool _renegotiateAgain = false;
+  final _remoteMedia = <String, _RemoteMedia>{};
   final _remotes = <String, RemoteSpeaker>{};
+  final Set<RTCRtpReceiver> _wiredReceivers = {};
+  bool _closed = false;
+  Future<void> _signalChain = Future.value();
 
-  /// Called when the set of remote audio streams changes.
+  /// Candidates trickled before the matching remote description.
+  final _pendingCandidates = <String, List<RTCIceCandidate>>{};
+
+  /// Called when the set of remotes (or their video state) changes.
   void Function(List<RemoteSpeaker>)? onRemotesChanged;
 
-  /// Called whenever the local camera track is added or removed so
-  /// the UI can show/hide the self-preview.
-  void Function(MediaStream? localStream)? onLocalStreamChanged;
+  /// Local camera preview frames, while the camera is on.
+  void Function(PreviewFrame frame)? onLocalPreview;
 
-  /// Called with `true` once both publisher + subscriber PCs reach
-  /// `connected`; `false` on disconnect.
+  /// Called with `true` once the publisher PC is `connected`; `false` after.
   void Function(bool connected)? onConnectionStateChanged;
 
   /// Surfaced for user-visible error toasts.
   void Function(String message)? onError;
 
   bool _pubConnected = false;
-  bool _subConnected = false;
 
   WalkiePeer({
     required this.signaling,
@@ -53,106 +85,140 @@ class WalkiePeer {
     this.iceServers = const [],
   });
 
-  bool get micEnabled => _micTrack?.enabled ?? false;
-  bool get cameraOn => _camTrack != null;
-  MediaStream? get localStream => _local;
+  bool get micEnabled => !(_mic?.muted ?? true);
+  bool get cameraOn => _camera != null;
+
+  RTCConfiguration get _config => RTCConfiguration(
+        defaultAudioCodecs: [OpusCodec()],
+        defaultVideoCodecs: [Vp8Codec()],
+      );
+
+  TurnIceAgent _agent() => TurnIceAgent(
+        iceServers: [
+          for (final u in iceServers) IceServer(urls: [u]),
+        ],
+        onError: (e) => onError?.call('ice: $e'),
+      );
 
   Future<void> connect() async {
-    signaling.onMessage = _onSignalMessage;
+    signaling.onMessage = (m) {
+      // In order: a trickle must not overtake the offer/answer before it.
+      _signalChain = _signalChain.then((_) => _onSignalMessage(m));
+    };
     await signaling.connect();
+
+    // Start muted — push-to-talk semantics.
+    _mic = await MicrophoneCapture.start(startMuted: true);
 
     await _ensurePublisher();
     await _ensureSubscriber();
 
     signaling.send({'type': 'join', 'uid': uid});
-
-    final offer = await _pub!.createOffer({
-      'offerToReceiveAudio': false,
-      'offerToReceiveVideo': false,
-    });
-    await _pub!.setLocalDescription(offer);
-    signaling.send({'type': 'offer', 'target': 'pub', 'sdp': offer.sdp});
+    await _sendPublisherOffer();
   }
 
   Future<void> _ensurePublisher() async {
-    final pc = await createPeerConnection({
-      'iceServers': iceServers,
-      'sdpSemantics': 'unified-plan',
-    });
+    final pc = RTCPeerConnection(_config);
     _pub = pc;
+    final audioTx = pc.addTransceiver(
+      trackOrKind: MediaKind.audio,
+      direction: RTCRtpTransceiverDirection.sendonly,
+      streams: [MediaStream(id: uid)],
+    );
+    final audio = RtpSendStream(audioTx.sender,
+        payloadType: audioTx.codecs.first.payloadType);
+    _subs.add(_mic!.packets.listen(audio.sendOpus));
 
-    final local = await navigator.mediaDevices.getUserMedia({
-      'audio': {
-        'echoCancellation': true,
-        'noiseSuppression': true,
-        'autoGainControl': true,
-      },
-      'video': false,
-    });
-    _local = local;
-    for (final t in local.getAudioTracks()) {
-      _micTrack = t;
-      // Start muted — push-to-talk semantics.
-      t.enabled = false;
-      await pc.addTrack(t, local);
-    }
-
-    pc.onIceCandidate = (cand) {
-      if (cand.candidate == null) return;
-      signaling.send({
-        'type': 'trickle',
-        'target': 'pub',
-        'candidate': cand.candidate,
-        'sdpMid': cand.sdpMid,
-        'sdpMLineIndex': cand.sdpMLineIndex,
-      });
-    };
-    pc.onConnectionState = (state) {
-      _pubConnected =
-          state == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+    pc.onIceCandidate = (cand) => _trickle('pub', cand);
+    pc.onConnectionStateChange = (state) {
+      _pubConnected = state == RTCPeerConnectionState.connected;
       _emitConnected();
     };
+    await pc.bindWithIceAgent(_agent());
   }
 
   Future<void> _ensureSubscriber() async {
-    final pc = await createPeerConnection({
-      'iceServers': iceServers,
-      'sdpSemantics': 'unified-plan',
-    });
+    final pc = RTCPeerConnection(_config);
     _sub = pc;
+    pc.onIceCandidate = (cand) => _trickle('sub', cand);
+    pc.onTrack = _onTrack;
+    await pc.bindWithIceAgent(_agent());
+  }
 
-    pc.onIceCandidate = (cand) {
-      if (cand.candidate == null) return;
-      signaling.send({
-        'type': 'trickle',
-        'target': 'sub',
-        'candidate': cand.candidate,
-        'sdpMid': cand.sdpMid,
-        'sdpMLineIndex': cand.sdpMLineIndex,
-      });
-    };
-    pc.onConnectionState = (state) {
-      _subConnected =
-          state == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
-      _emitConnected();
-    };
-    pc.onTrack = (event) {
-      if (event.streams.isEmpty) return;
-      final stream = event.streams.first;
-      // Use the stream id as the key; the SFU labels streams per
-      // publishing peer so this keeps one entry per remote uid.
-      final key = stream.id;
-      _remotes[key] = RemoteSpeaker(key, stream);
-      _notifyRemotes();
-      stream.onRemoveTrack = (_) {
-        _remotes.remove(key);
+  void _trickle(String target, RTCIceCandidate? cand) {
+    if (cand == null) return;
+    signaling.send({
+      'type': 'trickle',
+      'target': target,
+      'candidate': cand.candidate,
+      'sdpMid': cand.sdpMid,
+      'sdpMLineIndex': cand.sdpMLineIndex,
+    });
+  }
+
+  void _onTrack(RTCTrackEvent event) {
+    if (event.streams.isEmpty) return;
+    final receiver = event.receiver;
+    if (!_wiredReceivers.add(receiver)) return;
+    final id = event.streams.first.id;
+    final media = _remoteMedia.putIfAbsent(id, _RemoteMedia.new);
+    final speaker = _remotes.putIfAbsent(id, () => RemoteSpeaker(id));
+
+    if (event.track.kind == MediaKind.audio) {
+      final playback = media.audio ??= OpusPlayback();
+      _subs.add(receiver.onRtp.listen((rtp) {
+        speaker.lastAudioAt = DateTime.now();
+        try {
+          playback.add(rtp);
+        } catch (e) {
+          onError?.call('audio output: $e');
+        }
+      }));
+    } else {
+      final assembler = Vp8FrameAssembler();
+      _subs.add(receiver.onRtp.listen((rtp) async {
+        final frame = assembler.add(rtp);
+        if (frame == null) return;
+        final worker = await media.videoWorker();
+        worker.decode(frame);
+      }));
+      unawaited(media.videoWorker().then((w) {
+        speaker.video = w.frames;
         _notifyRemotes();
-      };
-    };
+      }));
+    }
+  }
+
+  /// Rebuilds the remote set from the SFU's latest subscriber offer: a
+  /// publisher that left disappears from the offer (or goes inactive).
+  void _syncRemotesWith(String offerSdp) {
+    final active = <String, Set<String>>{}; // stream id -> kinds
+    for (final m in parseSdp(offerSdp).mediaList) {
+      final dir = '${m['direction'] ?? 'sendrecv'}';
+      if (dir != 'sendonly' && dir != 'sendrecv') continue;
+      final msid = m['msid']?.toString();
+      if (msid == null || msid.isEmpty) continue;
+      final stream = msid.split(' ').first;
+      if (stream == '-') continue;
+      active.putIfAbsent(stream, () => {}).add('${m['type']}');
+    }
+    for (final id in _remotes.keys.toList()) {
+      if (!active.containsKey(id)) {
+        _remotes.remove(id);
+        _remoteMedia.remove(id)?.close();
+      }
+    }
+    for (final e in active.entries) {
+      final r = _remotes.putIfAbsent(e.key, () => RemoteSpeaker(e.key));
+      r.hasVideo = e.value.contains('video');
+    }
+    _notifyRemotes();
   }
 
   void _emitConnected() {
-    onConnectionStateChanged?.call(_pubConnected && _subConnected);
+    // The subscriber PC only negotiates once another member publishes, so a
+    // lone user is "connected" as soon as they can be heard.
+    onConnectionStateChanged?.call(_pubConnected);
   }
 
   void _notifyRemotes() {
@@ -165,34 +231,48 @@ class WalkiePeer {
         case 'answer':
           if (msg['target'] == 'pub' && _pub != null) {
             await _pub!.setRemoteDescription(
-              RTCSessionDescription(msg['sdp'] as String, 'answer'),
+              RTCSessionDescription(RTCSdpType.answer, msg['sdp'] as String),
             );
+            await _flushCandidates('pub', _pub!);
+            _negotiating = false;
+            if (_renegotiateAgain) {
+              _renegotiateAgain = false;
+              await _sendPublisherOffer();
+            }
           }
           break;
         case 'offer':
           if (msg['target'] == 'sub' && _sub != null) {
+            final sdp = msg['sdp'] as String;
             await _sub!.setRemoteDescription(
-              RTCSessionDescription(msg['sdp'] as String, 'offer'),
+              RTCSessionDescription(RTCSdpType.offer, sdp),
             );
-            final answer = await _sub!.createAnswer({});
+            await _flushCandidates('sub', _sub!);
+            final answer = await _sub!.createAnswer();
             await _sub!.setLocalDescription(answer);
             signaling.send({
               'type': 'answer',
               'target': 'sub',
               'sdp': answer.sdp,
             });
+            _syncRemotesWith(sdp);
           }
           break;
         case 'trickle':
-          final pc = msg['target'] == 'pub' ? _pub : _sub;
-          if (pc == null) return;
-          await pc.addCandidate(
-            RTCIceCandidate(
-              msg['candidate'] as String?,
-              msg['sdpMid'] as String?,
-              (msg['sdpMLineIndex'] as num?)?.toInt(),
-            ),
+          final target = msg['target'] == 'pub' ? 'pub' : 'sub';
+          final pc = target == 'pub' ? _pub : _sub;
+          final cand = msg['candidate'] as String?;
+          if (pc == null || cand == null || cand.isEmpty) return;
+          final ice = RTCIceCandidate(
+            candidate: cand,
+            sdpMid: msg['sdpMid'] as String?,
+            sdpMLineIndex: (msg['sdpMLineIndex'] as num?)?.toInt(),
           );
+          if (pc.remoteDescription == null) {
+            _pendingCandidates.putIfAbsent(target, () => []).add(ice);
+          } else {
+            await pc.addIceCandidate(ice);
+          }
           break;
         case 'error':
           onError?.call((msg['reason'] ?? 'unknown').toString());
@@ -203,122 +283,123 @@ class WalkiePeer {
     }
   }
 
-  /// Hot-mic: enable the local audio track so it actually publishes.
-  void pushToTalk() {
-    final t = _micTrack;
-    if (t == null) return;
-    t.enabled = true;
+  Future<void> _flushCandidates(String target, RTCPeerConnection pc) async {
+    final pending = _pendingCandidates.remove(target);
+    if (pending == null) return;
+    for (final c in pending) {
+      await pc.addIceCandidate(c);
+    }
   }
 
-  /// Release the floor: mute locally.
-  void releaseToTalk() {
-    final t = _micTrack;
-    if (t == null) return;
-    t.enabled = false;
-  }
+  /// Hot-mic: start sending encoded audio.
+  void pushToTalk() => _mic?.muted = false;
 
-  /// Lazily acquire the camera, add its track to the publisher PC,
-  /// and renegotiate. Idempotent.
+  /// Release the floor: stop sending audio.
+  void releaseToTalk() => _mic?.muted = true;
+
+  /// Acquire the camera, add a VP8 track to the publisher and renegotiate.
+  /// Idempotent.
   Future<void> enableCamera() async {
-    if (_camTrack != null) return;
     final pc = _pub;
-    final local = _local;
-    if (pc == null || local == null) return;
-    final MediaStream camStream;
+    if (_camera != null || pc == null) return;
+    final CameraCapture cam;
     try {
-      camStream = await navigator.mediaDevices.getUserMedia({
-        'audio': false,
-        'video': {
-          'width': {'ideal': 640},
-          'height': {'ideal': 480},
-          'frameRate': {'ideal': 24},
-          'facingMode': 'user',
-        },
-      });
+      cam = await CameraCapture.start(width: 640, height: 480, fps: 24);
     } catch (e) {
       onError?.call('camera: $e');
       return;
     }
-    final tracks = camStream.getVideoTracks();
-    if (tracks.isEmpty) {
-      onError?.call('camera: no video track');
-      return;
-    }
-    final t = tracks.first;
-    _camTrack = t;
-    // Attach to the same local stream id so the SFU groups them.
-    await local.addTrack(t);
-    _camSender = await pc.addTrack(t, local);
-    onLocalStreamChanged?.call(_local);
-    await _renegotiatePublisher();
+    _camera = cam;
+    _subs.add(cam.previews.listen((f) => onLocalPreview?.call(f)));
+    final tx = pc.addTransceiver(
+      trackOrKind: MediaKind.video,
+      direction: RTCRtpTransceiverDirection.sendonly,
+      streams: [MediaStream(id: uid)],
+    );
+    _camTx = tx;
+    final video =
+        RtpSendStream(tx.sender, payloadType: tx.codecs.first.payloadType);
+    _camSub = cam.frames.listen(video.sendVp8);
+    await _sendPublisherOffer();
+    // A keyframe right after the SFU knows the track.
+    Timer(const Duration(milliseconds: 500), () => _camera?.requestKeyframe());
   }
 
-  /// Stop the camera, drop the sender, and renegotiate. Idempotent.
+  /// Stop the camera, drop the track and renegotiate. Idempotent.
   Future<void> disableCamera() async {
-    final t = _camTrack;
+    final cam = _camera;
     final pc = _pub;
-    if (t == null || pc == null) return;
-    _camTrack = null;
-    try {
-      if (_camSender != null) {
-        await pc.removeTrack(_camSender!);
-      }
-    } catch (_) {}
-    _camSender = null;
-    try {
-      await _local?.removeTrack(t);
-    } catch (_) {}
-    try {
-      await t.stop();
-    } catch (_) {}
-    onLocalStreamChanged?.call(_local);
-    await _renegotiatePublisher();
+    if (cam == null || pc == null) return;
+    _camera = null;
+    await _camSub?.cancel();
+    _camSub = null;
+    final tx = _camTx;
+    _camTx = null;
+    if (tx != null) pc.removeTrack(tx.sender);
+    await cam.stop();
+    await _sendPublisherOffer();
   }
 
-  Future<void> _renegotiatePublisher() async {
+  Future<void> _sendPublisherOffer() async {
     final pc = _pub;
     if (pc == null) return;
-    if (_negotiating) return;
+    // One offer at a time: a change during negotiation goes in the next.
+    if (_negotiating) {
+      _renegotiateAgain = true;
+      return;
+    }
     _negotiating = true;
     try {
-      final offer = await pc.createOffer({
-        'offerToReceiveAudio': false,
-        'offerToReceiveVideo': false,
-      });
+      final offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       signaling.send({'type': 'offer', 'target': 'pub', 'sdp': offer.sdp});
     } catch (e) {
-      onError?.call('renegotiate: $e');
-    } finally {
       _negotiating = false;
+      onError?.call('renegotiate: $e');
     }
   }
 
   Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
     try {
       signaling.send({'type': 'leave'});
     } catch (_) {}
     await signaling.close();
+    for (final s in _subs) {
+      await s.cancel();
+    }
+    _subs.clear();
+    await _camSub?.cancel();
     try {
-      await _pub?.close();
+      _pub?.close();
     } catch (_) {}
     try {
-      await _sub?.close();
+      _sub?.close();
     } catch (_) {}
-    try {
-      for (final t in _local?.getTracks() ?? const <MediaStreamTrack>[]) {
-        await t.stop();
-      }
-      await _local?.dispose();
-    } catch (_) {}
+    await _camera?.stop();
+    await _mic?.stop();
+    for (final m in _remoteMedia.values) {
+      m.close();
+    }
+    _remoteMedia.clear();
     _pub = null;
     _sub = null;
-    _local = null;
-    _micTrack = null;
-    _camTrack = null;
-    _camSender = null;
+    _camera = null;
+    _mic = null;
     _remotes.clear();
     _notifyRemotes();
-    onLocalStreamChanged?.call(null);
+  }
+}
+
+class _RemoteMedia {
+  OpusPlayback? audio;
+  Future<Vp8DecodeWorker>? _video;
+
+  Future<Vp8DecodeWorker> videoWorker() => _video ??= Vp8DecodeWorker.start();
+
+  void close() {
+    audio?.close();
+    _video?.then((w) => w.close());
   }
 }

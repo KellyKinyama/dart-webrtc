@@ -109,7 +109,8 @@ class VpxEncoder {
       if (img != null && img != ffi.nullptr) lib.vpx_img_free(img);
       lib.vpx_codec_destroy(ctx);
       calloc.free(ctx);
-      calloc.free(cfg);
+      // cfg is freed in `finally`; freeing it here too was a double free
+      // that turned any init failure (e.g. ABI mismatch) into a crash.
       rethrow;
     } finally {
       calloc.free(cfg);

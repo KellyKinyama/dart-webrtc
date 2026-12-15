@@ -87,6 +87,20 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     COMPONENT Runtime)
 endif()
 
+# dart_usermedia's native shim (camera, microphone, speaker). Its loader looks
+# next to the executable, so bundle it there. Build it first with
+# dart-usermedia/native/scripts/build_native.ps1 (or set USERMEDIA_FFI_PATH).
+set(USERMEDIA_FFI_DLL
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../dart-usermedia/native/usermedia_ffi/build/usermedia_ffi.dll")
+if(EXISTS "${USERMEDIA_FFI_DLL}")
+  install(FILES "${USERMEDIA_FFI_DLL}"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+else()
+  message(WARNING "usermedia_ffi.dll not found at ${USERMEDIA_FFI_DLL}; "
+    "camera/microphone capture will not work.")
+endif()
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"

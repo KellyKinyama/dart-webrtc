@@ -1,33 +1,32 @@
 // VPX camera demo:
-//   - opens the first available camera,
+//   - captures the first camera with dart_usermedia (falls back to a
+//     synthetic test pattern when no camera / native library is available),
 //   - streams frames into a VP8/VP9 encoder,
 //   - immediately decodes them, and
 //   - shows the decoded frames side by side with the live preview.
 //
-// Tap the codec chip to switch between VP8 and VP9 at runtime (the pipeline
-// is rebuilt on the fly).
+// Capture, conversion and encode/decode all run in a background isolate
+// (see capture_pipeline.dart); this file is UI only.
+//
+// Tap the codec chip to cycle VP8 (pure Dart, media_codecs) → VP8 (libvpx)
+// → VP9 (libvpx); the pipeline is rebuilt on the fly.
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:camera/camera.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:pure_dart_webrtc/vpx.dart';
+import 'package:flutter/services.dart';
 
-import 'camera_image_to_i420.dart';
+import 'capture_pipeline.dart';
 import 'vpx_pipeline.dart';
 
-late final List<CameraDescription> _cameras;
+/// Android CAMERA runtime permission (see MainActivity.kt). Other platforms
+/// need no runtime request.
+const _permissions = MethodChannel('vpx_camera_demo/permissions');
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  try {
-    _cameras = await availableCameras();
-  } catch (e) {
-    debugPrint('availableCameras() failed: $e');
-    _cameras = const [];
-  }
   runApp(const VpxCameraApp());
 }
 
@@ -51,13 +50,15 @@ class _DemoPage extends StatefulWidget {
 }
 
 class _DemoPageState extends State<_DemoPage> {
-  CameraController? _controller;
-  VpxLoopbackPipeline? _pipeline;
-  VpxCodec _codec = VpxCodec.vp8;
-  bool _busy = false;
+  final _capture = CapturePipeline();
+  final _subs = <StreamSubscription<Object?>>[];
+  DemoCodec _codec = DemoCodec.vp8Dart;
+  ui.Image? _previewImage;
   ui.Image? _decodedImage;
   PipelineStats _stats = const PipelineStats(
       encodedFrames: 0, decodedFrames: 0, encodedBytes: 0, keyframes: 0);
+  String? _source;
+  String? _codecError;
   String? _error;
 
   @override
@@ -67,103 +68,70 @@ class _DemoPageState extends State<_DemoPage> {
   }
 
   Future<void> _start() async {
-    if (_cameras.isEmpty) {
-      setState(() => _error = 'No camera available on this device.');
+    if (Platform.isAndroid &&
+        await _permissions.invokeMethod<bool>('requestCamera') != true) {
+      setState(() => _error = 'Camera permission denied.');
       return;
     }
-    final controller = CameraController(
-      _cameras.first,
-      ResolutionPreset.medium,
-      enableAudio: false,
-      imageFormatGroup: defaultTargetPlatform == TargetPlatform.iOS ||
-              defaultTargetPlatform == TargetPlatform.macOS
-          ? ImageFormatGroup.bgra8888
-          : ImageFormatGroup.yuv420,
-    );
-    try {
-      await controller.initialize();
-    } catch (e) {
-      setState(() => _error = 'Camera init failed: $e');
-      return;
-    }
-    _controller = controller;
 
-    try {
-      // Build pipeline lazily on the first frame so we know the real WxH.
-      await controller.startImageStream(_onFrame);
-    } catch (e) {
-      setState(() => _error = 'Image stream failed: $e');
-      return;
-    }
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _onFrame(CameraImage image) async {
-    if (_busy) return; // Drop frames while the previous one is in-flight.
-    _busy = true;
-    try {
-      final i420 = CameraImageConverter.convert(image);
-      _pipeline ??= VpxLoopbackPipeline(
-        codec: _codec,
-        width: i420.width,
-        height: i420.height,
-        fps: 30,
-        bitrateKbps: 800,
-      );
-      final decoded = _pipeline!.process(i420);
-      if (decoded != null) {
-        final img = await _decodeToUiImage(decoded);
-        if (!mounted) return;
-        _decodedImage?.dispose();
+    _subs
+      ..add(_capture.preview.listen(
+        (img) {
+          if (!mounted) return img.dispose();
+          final old = _previewImage;
+          setState(() => _previewImage = img);
+          old?.dispose();
+        },
+        onError: (Object e) {
+          if (mounted) setState(() => _error = '$e');
+        },
+      ))
+      ..add(_capture.decoded.listen((event) {
+        final (img, stats) = event;
+        if (!mounted) return img.dispose();
+        final old = _decodedImage;
         setState(() {
           _decodedImage = img;
-          _stats = _pipeline!.stats;
+          _stats = stats;
         });
-      }
-    } catch (e, st) {
-      debugPrint('frame error: $e\n$st');
-    } finally {
-      _busy = false;
-    }
+        old?.dispose();
+      }))
+      ..add(_capture.source.listen((s) {
+        if (mounted) setState(() => _source = s);
+      }))
+      ..add(_capture.codecErrors.listen((e) {
+        if (mounted) setState(() => _codecError = e);
+      }));
+
+    await _capture.start(codec: _codec);
   }
 
-  Future<ui.Image> _decodeToUiImage(I420Frame f) async {
-    final bgra = i420ToBgra8888(f);
-    final buffer =
-        await ui.ImmutableBuffer.fromUint8List(Uint8List.fromList(bgra));
-    final descriptor = ui.ImageDescriptor.raw(
-      buffer,
-      width: f.width,
-      height: f.height,
-      pixelFormat: ui.PixelFormat.bgra8888,
-    );
-    final codec = await descriptor.instantiateCodec();
-    final frame = await codec.getNextFrame();
-    return frame.image;
-  }
-
-  Future<void> _switchCodec() async {
-    final next = _codec == VpxCodec.vp8 ? VpxCodec.vp9 : VpxCodec.vp8;
-    final old = _pipeline;
+  void _switchCodec() {
+    final next = _codec.next;
+    final old = _decodedImage;
     setState(() {
       _codec = next;
-      _pipeline = null;
+      _codecError = null;
+      _decodedImage = null;
     });
     old?.dispose();
+    _capture.switchCodec(next);
   }
 
   @override
   void dispose() {
-    _controller?.stopImageStream();
-    _controller?.dispose();
-    _pipeline?.dispose();
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _capture.dispose();
+    _previewImage?.dispose();
     _decodedImage?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
+    final codecLabel = _codec.label;
     return Scaffold(
       appBar: AppBar(
         title: const Text('VPX Camera Demo'),
@@ -172,7 +140,7 @@ class _DemoPageState extends State<_DemoPage> {
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: ActionChip(
               avatar: const Icon(Icons.swap_horiz, size: 18),
-              label: Text(_codec == VpxCodec.vp8 ? 'VP8' : 'VP9'),
+              label: Text(codecLabel),
               onPressed: _switchCodec,
             ),
           ),
@@ -180,23 +148,41 @@ class _DemoPageState extends State<_DemoPage> {
       ),
       body: _error != null
           ? Center(
-              child: Text(_error!, style: const TextStyle(color: Colors.red)))
-          : (controller == null || !controller.value.isInitialized)
+              child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(_error!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.red)),
+            ))
+          : _previewImage == null
               ? const Center(child: CircularProgressIndicator())
               : LayoutBuilder(
                   builder: (ctx, c) {
                     final wide = c.maxWidth > c.maxHeight;
                     final children = [
                       Expanded(
-                          child:
-                              _LabeledBox('Camera', CameraPreview(controller))),
+                        child: _LabeledBox(
+                          'Camera${_source == null ? '' : ' — $_source'}',
+                          RawImage(image: _previewImage, fit: BoxFit.contain),
+                        ),
+                      ),
                       Expanded(
                         child: _LabeledBox(
-                          'Decoded (${_codec == VpxCodec.vp8 ? "VP8" : "VP9"})',
-                          _decodedImage == null
-                              ? const Center(child: Text('warming up…'))
-                              : RawImage(
-                                  image: _decodedImage, fit: BoxFit.contain),
+                          'Decoded ($codecLabel)',
+                          _codecError != null
+                              ? Center(
+                                  child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Text(_codecError!,
+                                      textAlign: TextAlign.center,
+                                      style:
+                                          const TextStyle(color: Colors.red)),
+                                ))
+                              : _decodedImage == null
+                                  ? const Center(child: Text('warming up…'))
+                                  : RawImage(
+                                      image: _decodedImage,
+                                      fit: BoxFit.contain),
                         ),
                       ),
                     ];
@@ -206,7 +192,12 @@ class _DemoPageState extends State<_DemoPage> {
                             child: wide
                                 ? Row(children: children)
                                 : Column(children: children)),
-                        _StatsBar(stats: _stats),
+                        _StatsBar(
+                          stats: _stats,
+                          size: _previewImage == null
+                              ? null
+                              : '${_previewImage!.width}×${_previewImage!.height}',
+                        ),
                       ],
                     );
                   },
@@ -223,7 +214,10 @@ class _LabeledBox extends StatelessWidget {
   Widget build(BuildContext context) => Padding(
         padding: const EdgeInsets.all(8),
         child: Column(children: [
-          Text(label, style: Theme.of(context).textTheme.titleMedium),
+          Text(label,
+              style: Theme.of(context).textTheme.titleMedium,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis),
           const SizedBox(height: 4),
           Expanded(
             child: ClipRRect(
@@ -237,7 +231,8 @@ class _LabeledBox extends StatelessWidget {
 
 class _StatsBar extends StatelessWidget {
   final PipelineStats stats;
-  const _StatsBar({required this.stats});
+  final String? size;
+  const _StatsBar({required this.stats, this.size});
   @override
   Widget build(BuildContext context) {
     final kb = (stats.encodedBytes / 1024).toStringAsFixed(1);
@@ -250,6 +245,7 @@ class _StatsBar extends StatelessWidget {
         spacing: 16,
         runSpacing: 4,
         children: [
+          if (size != null) Text('capture: $size'),
           Text('encoded: ${stats.encodedFrames}'),
           Text('decoded: ${stats.decodedFrames}'),
           Text('keyframes: ${stats.keyframes}'),

@@ -31,7 +31,7 @@ import 'stats/stats.dart';
 /// Discriminator for the codecs the shard's `Sfu` should be configured
 /// with. Codec class instances aren't sendable across isolates, so the
 /// main isolate ships a tag and the worker reconstructs the instance.
-enum ShardCodec { vp8, vp9, h264, pcmu, pcma }
+enum ShardCodec { vp8, vp9, h264, opus, pcmu, pcma }
 
 /// Boot configuration for a [SessionShard]. All fields must be primitive
 /// or otherwise sendable across isolate boundaries.
@@ -119,7 +119,7 @@ class ShardConfig {
     required this.rtpBasePort,
     this.announceAddress,
     this.videoCodecs = const [ShardCodec.vp8],
-    this.audioCodecs = const [ShardCodec.pcmu],
+    this.audioCodecs = const [ShardCodec.opus, ShardCodec.pcmu],
     this.quiet = false,
     this.selfSfuId,
     this.upstreamSfuId,
@@ -1179,6 +1179,8 @@ class _ShardWorker {
           out.add(Vp9Codec());
         case ShardCodec.h264:
           out.add(H264Codec());
+        case ShardCodec.opus:
+          out.add(OpusCodec());
         case ShardCodec.pcmu:
           out.add(PcmuCodec());
         case ShardCodec.pcma:

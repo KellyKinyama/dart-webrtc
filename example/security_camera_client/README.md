@@ -14,21 +14,26 @@ phone/tablet/laptop ─[WHIP POST]──► whip_recorder ─► .ivf on disk
 
 ## Platforms
 
-| Platform | Status                                         |
-|----------|------------------------------------------------|
-| Android  | permissions wired (CAMERA, RECORD_AUDIO, …)    |
-| iOS      | Info.plist usage strings                       |
-| macOS    | entitlements (camera, mic, network.client)     |
-| Windows  | MediaFoundation via flutter_webrtc             |
-| Linux    | gstreamer via flutter_webrtc                   |
-| Web      | getUserMedia + RTCPeerConnection               |
+The media stack is pure Dart: capture comes from `dart_usermedia`, VP8
+and Opus from `media_codecs`, and WebRTC from `pure_dart_webrtc` acting as
+the active ICE/DTLS side (see [`../rtc_client`](../rtc_client/README.md)).
+There is no `flutter_webrtc` or `permission_handler`.
+
+| Platform | Status                                                   |
+|----------|----------------------------------------------------------|
+| Windows  | Media Foundation + WASAPI via dart_usermedia             |
+| Linux    | V4L2 + ALSA via dart_usermedia                           |
+| Android  | Camera2 + AAudio; permissions through a `MethodChannel`  |
+
+Build `dart-usermedia/native/usermedia_ffi` first. The Windows and Linux
+CMake files bundle the library next to the executable.
 
 ## Run
 
 ```powershell
-cd C:\www\dart\dart-webrtc\example\security_camera_client
+cd dart-webrtc\example\security_camera_client
 flutter pub get
-flutter run -d windows       # or chrome, or android, etc.
+flutter run -d windows       # or linux, android
 ```
 
 On first launch the app shows a **Settings** screen — fill in:
@@ -51,8 +56,9 @@ the recording cleanly.
 
 - `lib/src/app_settings.dart` — typed settings backed by
   `SharedPreferences`.
-- `lib/src/whip_publisher.dart` — WHIP state machine: `getUserMedia` →
-  `RTCPeerConnection` (sendonly) → `POST /whip` → apply answer → live.
+- `lib/src/whip_publisher.dart`: the WHIP state machine. Camera (VP8)
+  and microphone (Opus) capture → `RTCPeerConnection` (sendonly, bound
+  through `TurnIceAgent`) → `POST /whip` → apply answer → live.
   `stop()` sends `DELETE <Location>`.
 - `lib/screens/settings_screen.dart` — form with URL / token / camera /
   resolution validation.

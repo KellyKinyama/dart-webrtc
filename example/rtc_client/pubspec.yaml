@@ -1,0 +1,25 @@
+name: pure_dart_webrtc_rtc_client
+description: >-
+  Client-side building blocks for pure-Dart WebRTC apps: an active ICE agent
+  (turn_server's full RFC 8445 IceAgent) for RTCPeerConnection, plus
+  dart_usermedia capture / playback wired to media_codecs' pure-Dart VP8 and
+  Opus. Shared by security_camera_client and walkie_talkie_client.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.13.4
+
+dependencies:
+  pure_dart_webrtc:
+    path: ../../
+  turn_server:
+    path: ../../../dart-turn-server
+  dart_usermedia:
+    path: ../../../dart-usermedia
+  media_codecs:
+    path: ../../../media-codecs
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.24.0

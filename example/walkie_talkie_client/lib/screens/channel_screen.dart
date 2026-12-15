@@ -1,16 +1,33 @@
 // Single-channel walkie-talkie view: video tile grid for remote
 // peers + self-preview, a push-to-talk button for audio, and a
-// camera toggle. Remote audio is driven by the RTCVideoView's
-// underlying audio sink (works even for audio-only remotes via a
-// zero-sized hidden view).
+// camera toggle. Remote audio plays through dart_usermedia's AudioPlayer
+// inside WalkiePeer; tiles render RGBA frames (decoded VP8 for remotes, the
+// camera preview for yourself).
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/services.dart';
+import 'package:pure_dart_webrtc_rtc_client/rtc_client.dart'
+    show DecodedVideoFrame, PreviewFrame;
 
 import '../src/app_session.dart';
 import '../src/signaling.dart';
 import '../src/walkie_peer.dart';
+
+/// Android RECORD_AUDIO / CAMERA runtime permissions (MainActivity.kt).
+const _permissions = MethodChannel('walkie_talkie_client/permissions');
+
+Future<bool> _request(String permission) async {
+  if (!Platform.isAndroid) return true;
+  return await _permissions.invokeMethod<bool>('request', permission) ??
+      false;
+}
+
+/// An RGBA frame from either source.
+typedef _Frame = (int width, int height, Uint8List rgba);
 
 class ChannelScreen extends StatefulWidget {
   final AppSession session;
@@ -33,19 +50,21 @@ class _ChannelScreenState extends State<ChannelScreen> {
   bool _cameraBusy = false;
   String? _error;
   List<RemoteSpeaker> _remotes = const [];
-  final Map<String, RTCVideoRenderer> _renderers = {};
-  final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
+  final _localFrames = StreamController<_Frame>.broadcast();
+  Timer? _talkTicker;
 
   @override
   void initState() {
     super.initState();
-    _localRenderer.initialize();
     _connect();
+    // Refresh remote talking indicators.
+    _talkTicker = Timer.periodic(const Duration(milliseconds: 300), (_) {
+      if (mounted && _remotes.isNotEmpty) setState(() {});
+    });
   }
 
   Future<void> _connect() async {
-    final status = await Permission.microphone.request();
-    if (!status.isGranted) {
+    if (!await _request('microphone')) {
       setState(() => _error = 'Microphone permission denied');
       return;
     }
@@ -61,18 +80,18 @@ class _ChannelScreenState extends State<ChannelScreen> {
             signaling: SignalingChannel(wsUri),
             uid: widget.session.uid!,
             channelSid: widget.channelSid,
-            iceServers: const [
-              {'urls': 'stun:stun.l.google.com:19302'},
-            ],
+            iceServers: const ['stun:stun.l.google.com:19302'],
           )
           ..onConnectionStateChanged = (c) {
             if (mounted) setState(() => _connected = c);
           }
-          ..onRemotesChanged = _onRemotes
-          ..onLocalStreamChanged = (stream) {
-            if (!mounted) return;
-            _localRenderer.srcObject = stream;
-            setState(() {});
+          ..onRemotesChanged = (remotes) {
+            if (mounted) setState(() => _remotes = remotes);
+          }
+          ..onLocalPreview = (PreviewFrame f) {
+            if (!_localFrames.isClosed) {
+              _localFrames.add((f.width, f.height, f.rgba));
+            }
           }
           ..onError = (m) {
             if (mounted) setState(() => _error = m);
@@ -83,27 +102,6 @@ class _ChannelScreenState extends State<ChannelScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     }
-  }
-
-  Future<void> _onRemotes(List<RemoteSpeaker> remotes) async {
-    final activeIds = remotes.map((r) => r.uid).toSet();
-    for (final id in _renderers.keys.toList()) {
-      if (!activeIds.contains(id)) {
-        final r = _renderers.remove(id);
-        r?.srcObject = null;
-        await r?.dispose();
-      }
-    }
-    for (final r in remotes) {
-      var renderer = _renderers[r.uid];
-      if (renderer == null) {
-        renderer = RTCVideoRenderer();
-        await renderer.initialize();
-        _renderers[r.uid] = renderer;
-      }
-      renderer.srcObject = r.stream;
-    }
-    if (mounted) setState(() => _remotes = remotes);
   }
 
   void _pttDown(_) {
@@ -125,8 +123,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
         await peer.disableCamera();
         if (mounted) setState(() => _cameraOn = false);
       } else {
-        final s = await Permission.camera.request();
-        if (!s.isGranted) {
+        if (!await _request('camera')) {
           if (mounted) setState(() => _error = 'Camera permission denied');
           return;
         }
@@ -140,20 +137,10 @@ class _ChannelScreenState extends State<ChannelScreen> {
 
   @override
   void dispose() {
-    for (final r in _renderers.values) {
-      r.srcObject = null;
-      r.dispose();
-    }
-    _renderers.clear();
-    _localRenderer.srcObject = null;
-    _localRenderer.dispose();
+    _talkTicker?.cancel();
     _peer?.close();
+    _localFrames.close();
     super.dispose();
-  }
-
-  bool _streamHasVideo(MediaStream s) {
-    final tracks = s.getVideoTracks();
-    return tracks.any((t) => t.enabled);
   }
 
   @override
@@ -161,18 +148,18 @@ class _ChannelScreenState extends State<ChannelScreen> {
     final tiles = <_Tile>[
       _Tile(
         label: '${widget.session.uid} (you)',
-        renderer: _localRenderer,
-        hasVideo: _cameraOn,
+        frames: _cameraOn ? _localFrames.stream : null,
         talking: _talking,
         mirror: true,
       ),
       for (final r in _remotes)
         _Tile(
           label: r.uid,
-          renderer: _renderers[r.uid],
-          hasVideo:
-              _renderers[r.uid]?.srcObject != null && _streamHasVideo(r.stream),
-          talking: false,
+          frames: r.hasVideo
+              ? r.video?.map<_Frame>(
+                  (DecodedVideoFrame f) => (f.width, f.height, f.rgba))
+              : null,
+          talking: r.talking,
         ),
     ];
 
@@ -283,28 +270,16 @@ class _ChannelScreenState extends State<ChannelScreen> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (t.hasVideo && t.renderer != null)
-            RTCVideoView(
-              t.renderer!,
+          if (t.frames != null)
+            _FrameView(
+              key: ValueKey(t.frames),
+              frames: t.frames!,
               mirror: t.mirror,
-              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
             )
-          else ...[
+          else
             const Center(
               child: Icon(Icons.person, size: 64, color: Colors.white38),
             ),
-            // Keep an invisible video view so the audio sink stays
-            // connected for audio-only remotes.
-            if (t.renderer != null)
-              Offstage(
-                offstage: true,
-                child: SizedBox(
-                  width: 1,
-                  height: 1,
-                  child: RTCVideoView(t.renderer!),
-                ),
-              ),
-          ],
           Positioned(
             left: 8,
             bottom: 8,
@@ -342,15 +317,66 @@ class _ChannelScreenState extends State<ChannelScreen> {
 
 class _Tile {
   final String label;
-  final RTCVideoRenderer? renderer;
-  final bool hasVideo;
+  final Stream<_Frame>? frames;
   final bool talking;
   final bool mirror;
   _Tile({
     required this.label,
-    required this.renderer,
-    required this.hasVideo,
+    required this.frames,
     required this.talking,
     this.mirror = false,
   });
+}
+
+/// Renders the latest RGBA frame of [frames], dropping frames while the
+/// previous one is still being uploaded to the GPU.
+class _FrameView extends StatefulWidget {
+  const _FrameView({super.key, required this.frames, this.mirror = false});
+  final Stream<_Frame> frames;
+  final bool mirror;
+
+  @override
+  State<_FrameView> createState() => _FrameViewState();
+}
+
+class _FrameViewState extends State<_FrameView> {
+  StreamSubscription<_Frame>? _sub;
+  ui.Image? _image;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = widget.frames.listen((f) {
+      if (_busy) return;
+      _busy = true;
+      final (w, h, rgba) = f;
+      ui.decodeImageFromPixels(rgba, w, h, ui.PixelFormat.rgba8888, (img) {
+        _busy = false;
+        if (!mounted) return img.dispose();
+        final old = _image;
+        setState(() => _image = img);
+        old?.dispose();
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _image?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final img = _image;
+    if (img == null) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    final view = RawImage(image: img, fit: BoxFit.cover);
+    return widget.mirror
+        ? Transform.flip(flipX: true, child: view)
+        : view;
+  }
 }

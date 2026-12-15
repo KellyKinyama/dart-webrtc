@@ -49,6 +49,7 @@ import 'package:uuid/v4.dart';
 
 import 'media_stream.dart';
 import 'rtc_data_channel.dart';
+import 'rtc_ice_agent.dart';
 import 'rtc_ice_candidate.dart';
 import 'rtc_rtp_transceiver.dart';
 import 'rtc_session_description.dart';
@@ -543,6 +544,9 @@ class RTCPeerConnection {
       supportedCodecs: supported,
       codecsForMid: perMid,
       sendersForMid: senders,
+      // With an active ICE agent we also drive DTLS (client) when the
+      // offerer leaves the role open, so a passive pure-Dart offerer works.
+      dtlsRole: _iceAgent != null ? DtlsSetup.active : DtlsSetup.passive,
       extensionsForKind: {
         'audio': {for (final e in _extensionsFor(MediaKind.audio)) e.uri},
         'video': {
@@ -566,6 +570,12 @@ class RTCPeerConnection {
   List<IceCandidate> _hostCandidates() {
     final t = _transport;
     if (t == null) return const [];
+    if (_iceAgent != null) {
+      return [
+        for (final c in _agentCandidates)
+          if (_parseIceCandidate(c) case final parsed?) parsed,
+      ];
+    }
     const componentId = 1;
     return [
       for (var i = 0; i < _hostAddresses.length; i++)
@@ -721,6 +731,7 @@ class RTCPeerConnection {
     _remoteDescription = description;
     _reconfigureDemux();
     _fireTrackEventsForRemote(description);
+    if (_iceAgent != null) _startActiveIce(description);
   }
 
   /// Add a remote ICE candidate. Passing null marks "no more candidates".
@@ -734,8 +745,9 @@ class RTCPeerConnection {
     if (_remoteDescription == null) {
       throw StateError('addIceCandidate requires a remote description.');
     }
-    // No-op until ICE is wired through; the candidate is accepted so call
-    // sites match browser behaviour.
+    // With an active agent the candidate is paired and checked; the
+    // passive transport needs nothing (the remote agent checks us).
+    _iceAgent?.addRemoteCandidate(candidate.candidate);
   }
 
   // ---- Transport binding ---------------------------------------------
@@ -802,6 +814,7 @@ class RTCPeerConnection {
     RtcUdpTransport transport, {
     InternetAddress? announceAddress,
     List<InternetAddress>? announceAddresses,
+    bool emitCandidates = true,
   }) async {
     // One RTCPeerConnection = one remote ICE agent, so a nominated new
     // path always belongs to the existing DTLS association.
@@ -822,6 +835,9 @@ class RTCPeerConnection {
       ..onSecure = _onTransportSecure
       ..onRtp = _onTransportRtp
       ..onRtcp = _onTransportRtcp;
+
+    // An active ICE agent gathers (and announces) the candidates itself.
+    if (!emitCandidates) return transport;
 
     final hostMid =
         _transceivers.isNotEmpty ? (_transceivers.first.mid ?? '0') : '0';
@@ -909,6 +925,174 @@ class RTCPeerConnection {
 
   /// Returns the currently bound transport, or null.
   RtcUdpTransport? get transport => _transport;
+
+  // ---- Active ICE (client role) ---------------------------------------
+
+  RTCIceAgent? _iceAgent;
+  final List<String> _agentCandidates = [];
+  bool _activeIceStarted = false;
+  bool _dtlsClientStarted = false;
+
+  /// Like [bind], but [agent] drives ICE as the *controlling* agent:
+  /// it gathers the local candidates (host, srflx, relay — as configured
+  /// on the agent), checks the remote ones from the remote description and
+  /// [addIceCandidate], and selects the pair media flows on. When the
+  /// remote side is the DTLS server (`a=setup:passive`, or an offer that
+  /// leaves the role open — answers then say `a=setup:active`) this
+  /// connection runs the DTLS client handshake on the selected pair.
+  ///
+  /// Use this to connect to another pure-Dart endpoint (which only answers
+  /// checks) or to any ICE-Lite server. ICE restart is not supported in
+  /// this mode. Binds [address] (default: any IPv4) on [port] (default:
+  /// ephemeral); host candidates announce [announceAddresses] (default:
+  /// every non-loopback interface).
+  Future<RtcUdpTransport> bindWithIceAgent(
+    RTCIceAgent agent, {
+    InternetAddress? address,
+    int port = 0,
+    List<InternetAddress>? announceAddresses,
+  }) async {
+    _checkNotClosed();
+    if (_transport != null) {
+      throw StateError('RTCPeerConnection is already bound.');
+    }
+    final transport = await RtcUdpTransport.bind(
+      address ?? InternetAddress.anyIPv4,
+      port,
+      certificate: certificate,
+      stunPassword: _pwd,
+    );
+    _iceAgent = agent;
+    transport.iceAgent = agent;
+    await _attachTransport(transport,
+        announceAddresses: announceAddresses, emitCandidates: false);
+    // The agent selects one remote path; it never migrates a server peer.
+    transport.migrateOnNomination = false;
+
+    final mid =
+        _transceivers.isNotEmpty ? (_transceivers.first.mid ?? '0') : '0';
+    agent
+      ..onLocalCandidate = (c) {
+        if (_closed) return;
+        if (c == null) {
+          onIceCandidate?.call(null);
+          _setIceGatheringState(RTCIceGatheringState.complete);
+          return;
+        }
+        final line = c.startsWith('candidate:') ? c : 'candidate:$c';
+        _agentCandidates.add(line);
+        onIceCandidate?.call(RTCIceCandidate(
+          candidate: line,
+          sdpMid: mid,
+          sdpMLineIndex: 0,
+          usernameFragment: _ufrag,
+        ));
+      }
+      ..onSelectedPair = _onAgentSelectedPair
+      ..onRelayedPacket = (data, from, fromPort) {
+        _transport?.handleRelayedDatagram(data, from, fromPort);
+      }
+      ..attach(
+        socket: transport.socket,
+        localUfrag: _ufrag,
+        localPwd: _pwd,
+        hostAddresses: _hostAddresses,
+      );
+    _setIceGatheringState(RTCIceGatheringState.gathering);
+    agent.gather();
+    return transport;
+  }
+
+  /// Hands the remote ICE parameters and candidates to the agent and
+  /// decides the DTLS role, once per connection.
+  void _startActiveIce(RTCSessionDescription remote) {
+    final agent = _iceAgent!;
+    final parsed = parseSdp(remote.sdp);
+    final media = parsed.mediaList;
+    String? attr(String key) {
+      final v = parsed[key] ?? (media.isEmpty ? null : media.first[key]);
+      return v?.toString();
+    }
+
+    final firstStart = !_activeIceStarted;
+    if (!_activeIceStarted) {
+      final ufrag = attr('iceUfrag');
+      final pwd = attr('icePwd');
+      if (ufrag == null || pwd == null) return;
+      _activeIceStarted = true;
+      agent.setRemoteParameters(
+          ufrag: ufrag, pwd: pwd, iceLite: parsed['icelite'] != null);
+    }
+    final seen = <String>{};
+    for (final m in media) {
+      for (final c in (m['candidates'] as List? ?? const []).cast<Map>()) {
+        final line = 'candidate:${c['foundation']} ${c['component']} '
+            '${c['transport']} ${c['priority']} ${c['ip']} ${c['port']} '
+            'typ ${c['type']}';
+        if (seen.add('${c['ip']}:${c['port']}:${c['transport']}')) {
+          agent.addRemoteCandidate(line);
+        }
+      }
+    }
+    // Renegotiation keeps the established transport and its state.
+    if (!firstStart) return;
+    _setIceConnectionState(RTCIceConnectionState.checking);
+    _setConnectionState(RTCPeerConnectionState.connecting);
+    // A pair may already have been selected (trickled candidates).
+    final pending = _pendingSelectedPair;
+    if (pending != null) _onAgentSelectedPair(pending.$1, pending.$2);
+  }
+
+  (InternetAddress, int)? _pendingSelectedPair;
+
+  /// We are the DTLS client unless the remote claimed it (`active`).
+  bool get _isDtlsClient {
+    final remote = _remoteDescription;
+    if (remote == null) return false;
+    final parsed = parseSdp(remote.sdp);
+    final media = parsed.mediaList;
+    final setup =
+        (parsed['setup'] ?? (media.isEmpty ? null : media.first['setup']))
+            ?.toString();
+    return setup != 'active';
+  }
+
+  void _onAgentSelectedPair(InternetAddress address, int port) {
+    final transport = _transport;
+    final agent = _iceAgent;
+    if (_closed || transport == null || agent == null) return;
+    if (_remoteDescription == null) {
+      _pendingSelectedPair = (address, port);
+      return;
+    }
+    // A DTLS server waits for the remote client's ClientHello on the pair.
+    if (!_isDtlsClient || _dtlsClientStarted) return;
+    _dtlsClientStarted = true;
+    unawaited(transport
+        .connectDtlsClient(address, port, send: (d) => agent.send(d))
+        .then<void>((_) {}, onError: (Object e) {
+      if (_closed) return;
+      _setIceConnectionState(RTCIceConnectionState.failed);
+      _setConnectionState(RTCPeerConnectionState.failed);
+    }));
+  }
+
+  /// Parses an SDP `candidate:` line into the offer/answer builder's form.
+  static IceCandidate? _parseIceCandidate(String line) {
+    final v = line.startsWith('a=') ? line.substring(2) : line;
+    final m = RegExp(r'^candidate:(\S+) (\d+) (\S+) (\d+) (\S+) (\d+) typ (\S+)')
+        .firstMatch(v);
+    if (m == null) return null;
+    return IceCandidate(
+      foundation: m[1]!,
+      component: int.parse(m[2]!),
+      transport: m[3]!.toLowerCase(),
+      priority: int.parse(m[4]!),
+      address: m[5]!,
+      port: int.parse(m[6]!),
+      type: m[7]!,
+    );
+  }
 
   /// First successfully-secured remote peer. Currently the only peer
   /// surfaced — multi-peer broadcast lives at the [RtcUdpTransport] layer.
@@ -1001,6 +1185,8 @@ class RTCPeerConnection {
     }
     unawaited(_transport?.close());
     _transport = null;
+    _iceAgent?.close();
+    _iceAgent = null;
     _activePeer = null;
     _setSignalingState(RTCSignalingState.closed);
     _setIceConnectionState(RTCIceConnectionState.closed);

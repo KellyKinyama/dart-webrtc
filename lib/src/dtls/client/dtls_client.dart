@@ -195,16 +195,24 @@ class DtlsClient {
 
   /// [certificate] authenticates the client when the server asks (a
   /// self-signed one is made otherwise); [srtpProfiles] go in `use_srtp`.
+  ///
+  /// With [sendRaw] the client owns no socket: records go to [sendRaw] and
+  /// inbound datagrams must be fed to [handleDatagram] (e.g. by a WebRTC
+  /// transport that multiplexes STUN/DTLS/SRTP on one socket).
   DtlsClient(
     this.serverAddress,
     this.serverPort, {
     EcdsaCert? certificate,
     this.srtpProfiles = const [0x0007, 0x0001],
     this.beforeHandshake,
+    this.sendRaw,
   }) : certificate = certificate ?? generateSelfSignedCertificate();
 
   final EcdsaCert certificate;
   final List<int> srtpProfiles;
+
+  /// External transport for outbound records; see the constructor.
+  final void Function(Uint8List record)? sendRaw;
 
   /// Run on the bound socket before the ClientHello, as a browser runs
   /// its ICE checks before DTLS (answers to them are dropped, or go to
@@ -249,16 +257,18 @@ class DtlsClient {
   }
 
   Future<void> _runHandshake() async {
-    _socket = await RawDatagramSocket.bind(
-        serverAddress.type == InternetAddressType.IPv6
-            ? InternetAddress.anyIPv6
-            : InternetAddress.anyIPv4,
-        0);
-    // Bump the receive buffer to absorb bursts of fragmented handshake
-    // records on loopback. Best-effort across platforms.
-    _trySetRcvBuf(_socket, 1 << 20);
-    _sub = _socket.listen(_onEvent);
-    await beforeHandshake?.call(_socket);
+    if (sendRaw == null) {
+      _socket = await RawDatagramSocket.bind(
+          serverAddress.type == InternetAddressType.IPv6
+              ? InternetAddress.anyIPv6
+              : InternetAddress.anyIPv4,
+          0);
+      // Bump the receive buffer to absorb bursts of fragmented handshake
+      // records on loopback. Best-effort across platforms.
+      _trySetRcvBuf(_socket, 1 << 20);
+      _sub = _socket.listen(_onEvent);
+      await beforeHandshake?.call(_socket);
+    }
 
     final keys = generateP256Keys();
     _clientPrivateKey = keys.privateKey;
@@ -371,6 +381,10 @@ class DtlsClient {
     if (_closed) return;
     _closed = true;
     _unsentTimer?.cancel();
+    // Wake a handshake waiting for data so it fails instead of hanging.
+    final w = _waitForData;
+    if (w != null && !w.isCompleted) w.complete();
+    if (sendRaw != null) return;
     try {
       await _sub.cancel();
     } catch (_) {/* sub may not have been set if connect() failed early */}
@@ -682,6 +696,11 @@ class DtlsClient {
   Timer? _unsentTimer;
 
   void _send(Uint8List record) {
+    final raw = sendRaw;
+    if (raw != null) {
+      if (!_closed) raw(record);
+      return;
+    }
     _unsent.add(record);
     if (_unsent.length == 1) _flushUnsent();
   }
@@ -712,12 +731,28 @@ class DtlsClient {
         onApplicationDatagram?.call(dg);
         continue;
       }
-      if (_established) {
-        _queueApplicationDatagram(Uint8List.fromList(dg.data));
-        continue;
-      }
-      _incoming.add(dg.data);
+      _acceptDtls(dg.data);
     }
+    _wakeReader();
+  }
+
+  /// Feeds one inbound DTLS datagram when the client runs over an external
+  /// transport (see [sendRaw]).
+  void handleDatagram(Uint8List data) {
+    if (_closed || !_looksLikeDtls(data)) return;
+    _acceptDtls(data);
+    _wakeReader();
+  }
+
+  void _acceptDtls(List<int> data) {
+    if (_established) {
+      _queueApplicationDatagram(Uint8List.fromList(data));
+    } else {
+      _incoming.add(data);
+    }
+  }
+
+  void _wakeReader() {
     final w = _waitForData;
     if (_incoming.isNotEmpty && w != null && !w.isCompleted) {
       _waitForData = null;

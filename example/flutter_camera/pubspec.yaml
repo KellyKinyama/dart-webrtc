@@ -4,14 +4,20 @@ publish_to: "none"
 version: 0.1.0
 
 environment:
-  sdk: ^3.6.2
+  sdk: ^3.13.4
   flutter: ">=3.16.0"
 
 dependencies:
   flutter:
     sdk: flutter
-  camera: ^0.11.0
-  path_provider: ^2.1.4
+  # Camera capture (Media Foundation / V4L2 / Camera2) via the native
+  # usermedia_ffi shim — see README "Native libraries". The Android CAMERA
+  # permission is requested via a method channel in MainActivity.kt.
+  dart_usermedia:
+    path: ../../../dart-usermedia
+  # Pure-Dart VP8 encoder/decoder (default codec; no libvpx needed).
+  media_codecs:
+    path: ../../../media-codecs
   pure_dart_webrtc:
     path: ../../
 

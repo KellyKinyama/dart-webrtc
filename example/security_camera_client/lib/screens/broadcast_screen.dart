@@ -1,10 +1,17 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/services.dart';
+import 'package:pure_dart_webrtc_rtc_client/rtc_client.dart' show PreviewFrame;
 
 import '../src/app_settings.dart';
 import '../src/whip_publisher.dart';
 import 'settings_screen.dart';
+
+/// Android CAMERA + RECORD_AUDIO runtime permissions (MainActivity.kt).
+const _permissions = MethodChannel('security_camera_client/permissions');
 
 class BroadcastScreen extends StatefulWidget {
   const BroadcastScreen({super.key, required this.settings});
@@ -15,29 +22,38 @@ class BroadcastScreen extends StatefulWidget {
 }
 
 class _BroadcastScreenState extends State<BroadcastScreen> {
-  final RTCVideoRenderer _renderer = RTCVideoRenderer();
+  ui.Image? _preview;
+  bool _previewBusy = false;
   WhipPublisher? _pub;
   WhipState _state = WhipState.idle;
   String? _error;
   final List<String> _log = [];
 
   @override
-  void initState() {
-    super.initState();
-    _renderer.initialize();
-  }
-
-  @override
   void dispose() {
-    _renderer.srcObject = null;
-    _renderer.dispose();
     _pub?.stop();
+    _preview?.dispose();
     super.dispose();
   }
 
   Future<bool> _requestPermissions() async {
-    final res = await [Permission.camera, Permission.microphone].request();
-    return res.values.every((s) => s.isGranted);
+    if (!Platform.isAndroid) return true;
+    return await _permissions.invokeMethod<bool>('requestCameraAndMic') ??
+        false;
+  }
+
+  void _onPreview(PreviewFrame f) {
+    // Drop frames while the previous one is still being uploaded.
+    if (_previewBusy || !mounted) return;
+    _previewBusy = true;
+    ui.decodeImageFromPixels(f.rgba, f.width, f.height, ui.PixelFormat.rgba8888,
+        (img) {
+      _previewBusy = false;
+      if (!mounted) return img.dispose();
+      final old = _preview;
+      setState(() => _preview = img);
+      old?.dispose();
+    });
   }
 
   Future<void> _start() async {
@@ -61,10 +77,7 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
       if (!mounted) return;
       setState(() => _state = s);
     };
-    pub.onLocalStream = (s) {
-      if (!mounted) return;
-      setState(() => _renderer.srcObject = s);
-    };
+    pub.onPreview = _onPreview;
     pub.onLog = (line) {
       if (!mounted) return;
       setState(() {
@@ -84,7 +97,10 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
   Future<void> _stop() async {
     await _pub?.stop();
     _pub = null;
-    if (mounted) setState(() => _renderer.srcObject = null);
+    if (!mounted) return;
+    final old = _preview;
+    setState(() => _preview = null);
+    old?.dispose();
   }
 
   void _openSettings() {
@@ -135,7 +151,7 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
                 child: Stack(
                   children: [
                     Positioned.fill(
-                      child: _renderer.srcObject == null
+                      child: _preview == null
                           ? const Center(
                               child: Icon(
                                 Icons.videocam_off,
@@ -143,12 +159,7 @@ class _BroadcastScreenState extends State<BroadcastScreen> {
                                 color: Colors.white24,
                               ),
                             )
-                          : RTCVideoView(
-                              _renderer,
-                              objectFit: RTCVideoViewObjectFit
-                                  .RTCVideoViewObjectFitCover,
-                              mirror: false,
-                            ),
+                          : RawImage(image: _preview, fit: BoxFit.cover),
                     ),
                     Positioned(
                       top: 12,

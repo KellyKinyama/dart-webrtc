@@ -63,7 +63,7 @@ class ShardConfigTemplate {
     required this.rtpBasePort,
     this.announceAddress,
     this.videoCodecs = const [ShardCodec.vp8],
-    this.audioCodecs = const [ShardCodec.pcmu],
+    this.audioCodecs = const [ShardCodec.opus, ShardCodec.pcmu],
     this.portsPerShard = 64,
     this.quiet = false,
     this.bridgeIdleTimeoutMs,

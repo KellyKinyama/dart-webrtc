@@ -34,11 +34,16 @@ dependencies:
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
-  flutter_webrtc: ^0.14.2
   http: ^1.2.2
   web_socket_channel: ^3.0.1
   shared_preferences: ^2.3.2
-  permission_handler: ^11.3.1
+  # Pure-Dart WebRTC + capture/playback/codec stack (mic, camera and
+  # speaker via dart_usermedia, Opus/VP8 via media_codecs, active ICE via
+  # turn_server). Android permissions are requested in MainActivity.kt.
+  pure_dart_webrtc:
+    path: ../../
+  pure_dart_webrtc_rtc_client:
+    path: ../rtc_client
 
 dev_dependencies:
   flutter_test:

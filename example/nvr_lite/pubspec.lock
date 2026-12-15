@@ -327,6 +327,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.12.20"
+  media_codecs:
+    dependency: transitive
+    description:
+      path: "../../../media-codecs"
+      relative: true
+    source: path
+    version: "0.1.0"
   meta:
     dependency: transitive
     description:

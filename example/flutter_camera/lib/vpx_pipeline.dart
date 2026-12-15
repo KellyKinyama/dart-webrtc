@@ -4,7 +4,19 @@
 
 import 'package:pure_dart_webrtc/vpx.dart';
 
-class VpxLoopbackPipeline {
+/// Encoder -> decoder round-trip for one codec implementation.
+abstract interface class LoopbackPipeline {
+  /// Push one captured frame through encoder + decoder. Returns the most
+  /// recent decoded frame, or null if nothing was emitted for this frame.
+  I420Frame? process(I420Frame frame);
+
+  PipelineStats get stats;
+
+  void dispose();
+}
+
+/// libvpx (native) VP8/VP9 loopback.
+class VpxLoopbackPipeline implements LoopbackPipeline {
   final VpxCodec codec;
   final int width;
   final int height;
@@ -41,6 +53,7 @@ class VpxLoopbackPipeline {
   /// Push one captured [I420Frame] through encoder + decoder. Returns the
   /// most recent decoded frame (or null if the encoder buffered without
   /// emitting a packet).
+  @override
   I420Frame? process(I420Frame frame) {
     I420Frame? lastDecoded;
     final packets = _encoder.encode(frame, pts: _pts++);
@@ -56,6 +69,7 @@ class VpxLoopbackPipeline {
     return lastDecoded;
   }
 
+  @override
   PipelineStats get stats => PipelineStats(
         encodedFrames: _encodedFrames,
         decodedFrames: _decodedFrames,
@@ -63,6 +77,7 @@ class VpxLoopbackPipeline {
         keyframes: _keyframes,
       );
 
+  @override
   void dispose() {
     _encoder.dispose();
     _decoder.dispose();

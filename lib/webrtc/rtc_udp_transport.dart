@@ -12,6 +12,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:pure_dart_webrtc/src/dtls/dtls_message.dart' as dtls;
+import 'package:pure_dart_webrtc/src/dtls/client/dtls_client.dart';
 import 'package:pure_dart_webrtc/src/dtls/server/dtls_session.dart';
 import 'package:pure_dart_webrtc/src/dtls/cert/ecdsa_cert.dart' show EcdsaCert;
 import 'package:pure_dart_webrtc/src/srtp/protection_profiles.dart';
@@ -20,6 +21,7 @@ import 'package:pure_dart_webrtc/src/srtp/srtp_context.dart';
 import 'package:pure_dart_webrtc/src/srtp/srtp_manager.dart';
 import 'package:pure_dart_webrtc/src/stun/stun_server.dart' as stun;
 
+import 'rtc_ice_agent.dart';
 import 'udp_send_queue.dart';
 
 /// When true, prints a line for every STUN / DTLS / SRTP packet that
@@ -64,6 +66,20 @@ class RtcPeerTransport {
   int remotePort;
   final DtlsSession dtlsSession;
   SRTPContext? srtp;
+
+  /// Set when this endpoint is the DTLS *client* for the peer (see
+  /// [RtcUdpTransport.connectDtlsClient]); [dtlsSession] is then unused.
+  DtlsClient? dtlsClient;
+
+  /// Outbound path for this peer when it isn't a plain socket send (an
+  /// [RTCIceAgent]'s selected pair, which may be a TURN relay).
+  void Function(Uint8List data)? sendOverride;
+
+  /// Serialises [dtlsSession] input: a client that sends each record of a
+  /// flight in its own datagram (ClientKeyExchange, ChangeCipherSpec,
+  /// Finished) must have them handled in order, or the later ones arrive
+  /// before the keys exist and are dropped until a retransmission.
+  Future<void> _dtlsQueue = Future<void>.value();
 
   /// SRTP packet/byte counters (for `RTCPeerConnection.getStats()`).
   int packetsSent = 0;
@@ -396,6 +412,61 @@ class RtcUdpTransport {
   InternetAddress get address => _socket.address;
   int get port => _socket.port;
 
+  /// The underlying media socket, for an [RTCIceAgent] that shares it.
+  RawDatagramSocket get socket => _socket;
+
+  /// When set, every inbound STUN datagram goes to this agent instead of
+  /// the embedded passive STUN responder (see [RTCIceAgent]).
+  RTCIceAgent? iceAgent;
+
+  /// Feed a datagram that arrived outside the socket (a TURN relay) as if
+  /// [address]:[port] had sent it here.
+  void handleRelayedDatagram(
+          Uint8List data, InternetAddress address, int port) =>
+      _handleDatagram(Datagram(data, address, port));
+
+  /// Run the DTLS client handshake with [address]:[port], sending through
+  /// [send], and key SRTP for the client role. Completes with the secured
+  /// peer (after [onSecure] fired); throws if the handshake fails.
+  Future<RtcPeerTransport> connectDtlsClient(
+      InternetAddress address, int port,
+      {required void Function(Uint8List data) send}) async {
+    if (_closed) throw StateError('RtcUdpTransport is closed.');
+    final key = _PeerKey(address.address, port);
+    _peers.remove(key)?.disposeSrtp();
+    final peer = RtcPeerTransport(
+      remoteAddress: address,
+      remotePort: port,
+      dtlsSession: DtlsSession(
+          serverCert: _certificate,
+          sendRaw: (b) => send(Uint8List.fromList(b))),
+      discoveryMethod: 'ice',
+    )..sendOverride = send;
+    final client = DtlsClient(
+      address,
+      port,
+      certificate: _certificate,
+      srtpProfiles: [_protectionProfile.value],
+      sendRaw: send,
+    );
+    peer.dtlsClient = client;
+    _peers[key] = peer;
+    onPeer?.call(peer);
+    await client.connect();
+    _initSrtpForPeer(peer);
+    onSecure?.call(peer);
+    return peer;
+  }
+
+  void _sendToPeer(RtcPeerTransport peer, Uint8List data) {
+    final via = peer.sendOverride;
+    if (via != null) {
+      via(data);
+    } else {
+      sendTo(data, peer.remoteAddress, peer.remotePort);
+    }
+  }
+
   /// Send a raw datagram to [remote].
   void sendTo(Uint8List data, InternetAddress remote, int remotePort) {
     if (_closed) return;
@@ -491,7 +562,7 @@ class RtcUdpTransport {
     if (ctx == null || ctx.gcm == null) return false;
     final pkt = rtp.Packet.unmarshal(rtpBytes);
     final encrypted = await ctx.encryptRtpPacket(pkt);
-    sendTo(encrypted, peer.remoteAddress, peer.remotePort);
+    _sendToPeer(peer, encrypted);
     peer.packetsSent++;
     peer.bytesSent += encrypted.length;
     return true;
@@ -502,7 +573,7 @@ class RtcUdpTransport {
     final ctx = peer.srtp;
     if (ctx == null || ctx.gcm == null) return false;
     final encrypted = await ctx.encryptRtcpPacket(rtcpBytes);
-    sendTo(encrypted, peer.remoteAddress, peer.remotePort);
+    _sendToPeer(peer, encrypted);
     peer.rtcpPacketsSent++;
     return true;
   }
@@ -523,6 +594,7 @@ class RtcUdpTransport {
     // reference next we don't want stale GCM state lingering.
     for (final p in _peers.values) {
       p.disposeSrtp();
+      unawaited(p.dtlsClient?.close());
     }
     _peers.clear();
     final mux = _mux;
@@ -595,6 +667,13 @@ class RtcUdpTransport {
         // ignore: avoid_print
         print('[udp ${_socket.address.address}:${_socket.port}] STUN '
             '${data.length}B from ${dg.address.address}:${dg.port}');
+      }
+      // An active ICE agent owns connectivity checks: it answers requests
+      // and matches responses to its own checks.
+      final agent = iceAgent;
+      if (agent != null) {
+        agent.handleStun(data, dg.address, dg.port);
+        return;
       }
       // If this is a response to one of our outbound binding queries
       // (srflx gathering), consume it locally instead of forwarding to the
@@ -714,10 +793,16 @@ class RtcUdpTransport {
       }
       // Feed DTLS into the per-peer session. After the handshake completes
       // the session callback wires up SRTP for this peer.
-      unawaited(p.dtlsSession.handleDatagram(data).catchError((e, st) {
-        // ignore: avoid_print
-        print('[dtls] handleDatagram threw: $e\n$st');
-      }));
+      final client = p.dtlsClient;
+      if (client != null) {
+        client.handleDatagram(data);
+        return;
+      }
+      p._dtlsQueue = p._dtlsQueue.then((_) =>
+          p.dtlsSession.handleDatagram(data).catchError((Object e, st) {
+            // ignore: avoid_print
+            print('[dtls] handleDatagram threw: $e\n$st');
+          }));
       return;
     }
 
@@ -889,10 +974,14 @@ class RtcUdpTransport {
     }
     final keyLen = _protectionProfile.keyLength();
     final saltLen = _protectionProfile.saltLength();
-    final keyingMaterial =
-        peer.dtlsSession.context.exportKeyingMaterial(keyLen * 2 + saltLen * 2);
+    final kmLen = keyLen * 2 + saltLen * 2;
+    final client = peer.dtlsClient;
+    final keyingMaterial = client != null
+        ? client.exportKeyingMaterial(kmLen)
+        : peer.dtlsSession.context.exportKeyingMaterial(kmLen);
     final ctx = SRTPContext(protectionProfile: _protectionProfile);
-    SRTPManager().initCipherSuiteForRole(ctx, keyingMaterial, SrtpRole.server);
+    SRTPManager().initCipherSuiteForRole(ctx, keyingMaterial,
+        client != null ? SrtpRole.client : SrtpRole.server);
     peer.srtp = ctx;
   }
 }

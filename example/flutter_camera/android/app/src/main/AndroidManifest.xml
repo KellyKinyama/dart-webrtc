@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- dart_usermedia opens the camera via the NDK Camera2 API; requested
+         at runtime in main.dart (permission_handler). -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <application
         android:label="vpx_camera_demo"
         android:name="${applicationName}"

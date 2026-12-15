@@ -4,3 +4,10 @@ analyzer:
   errors:
     # The example targets Flutter 3.16+; allow newer dart features.
     invalid_annotation_target: ignore
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - windows/**
+    - macos/**
+    - linux/**

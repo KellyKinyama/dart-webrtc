@@ -14,6 +14,7 @@
 library;
 
 export 'peer_connection.dart';
+export 'rtc_ice_agent.dart';
 export 'rtc_udp_transport.dart';
 
 // Re-export codec constructors so callers don't need a second import.
