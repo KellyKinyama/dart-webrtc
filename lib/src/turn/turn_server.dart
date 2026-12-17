@@ -138,7 +138,7 @@ class TurnServer {
       nonceLifetime,
       allowPeer,
     );
-    s._sub = s._socket.listen(s._onEvent);
+    s._sub = s._socket.listen(s._onEvent, onError: (_) {});
     s._sweeper = Timer.periodic(const Duration(seconds: 30), (_) => s.sweep());
     return s;
   }
@@ -148,7 +148,8 @@ class TurnServer {
   /// framed on the stream (RFC 8656 §12.5). An allocation made over a
   /// connection ends with it.
   void serve(Stream<Socket> connections) {
-    _listeners.add(connections.listen(_onConnection));
+    // A failed accept (or TLS handshake) is one client's, not the server's.
+    _listeners.add(connections.listen(_onConnection, onError: (_) {}));
   }
 
   /// TCP or TLS connections open now.
@@ -233,6 +234,10 @@ class TurnServer {
       _delete(from.key);
       s.destroy();
     }
+
+    // Writes to a connection the client reset fail here, not in add();
+    // unhandled, that error would end the process.
+    s.done.then((_) {}, onError: (_) => done());
 
     s.listen((chunk) {
       buffered = buffered.isEmpty
@@ -370,7 +375,7 @@ class TurnServer {
       final lifetime = _lifetime(msg.uint32(StunAttr.lifetime));
       final a = _Allocation(dg, relay, msg.string(StunAttr.username)!, key,
           _clock().add(lifetime));
-      a.sub = relay.listen((e) => _onRelay(a, e));
+      a.sub = relay.listen((e) => _onRelay(a, e), onError: (_) {});
       _allocations[tuple] = a;
       _reply(
           dg,

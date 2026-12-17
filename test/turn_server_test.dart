@@ -484,5 +484,69 @@ void main() {
       expect(server.connectionCount, 0);
       expect((await client.allocate()).cls, StunClass.successResponse);
     });
+
+    test('a client gone mid-reply (connection reset) is not fatal', () async {
+      // A write to a reset connection fails on the socket's done future,
+      // outside any try; unhandled, it ended the process.
+      final inbound = StreamController<Uint8List>();
+      final reset = _ResetSocket(inbound.stream);
+      final connections = StreamController<Socket>();
+      server.serve(connections.stream);
+      connections.add(reset);
+      inbound.add(StunPacket.request(StunMethodNumber.binding, []).encode());
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(reset.written, isNotEmpty, reason: 'the server replied');
+      reset.reset();
+      connections.addError(const SocketException('accept failed'));
+      await inbound.close();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(reset.destroyed, isTrue);
+      expect((await client.allocate()).cls, StunClass.successResponse);
+      await connections.close();
+    });
   });
+}
+
+/// A connection whose peer has reset it: reads work until [inbound]
+/// ends, writes are taken, and [done] fails as `dart:io` reports a reset.
+final class _ResetSocket extends Stream<Uint8List> implements Socket {
+  _ResetSocket(this.inbound);
+
+  final Stream<Uint8List> inbound;
+  final written = <List<int>>[];
+  var destroyed = false;
+
+  final _done = Completer<void>();
+
+  /// The client resets the connection.
+  void reset() =>
+      _done.completeError(const SocketException('Connection reset by peer',
+          osError: OSError('Connection reset by peer', 104)));
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  StreamSubscription<Uint8List> listen(void Function(Uint8List)? onData,
+          {Function? onError, void Function()? onDone, bool? cancelOnError}) =>
+      inbound.listen(onData,
+          onError: onError, onDone: onDone, cancelOnError: cancelOnError);
+
+  @override
+  void add(List<int> data) => written.add(data);
+
+  @override
+  void destroy() => destroyed = true;
+
+  @override
+  bool setOption(SocketOption option, bool enabled) => true;
+
+  @override
+  InternetAddress get remoteAddress => InternetAddress.loopbackIPv4;
+
+  @override
+  int get remotePort => 40000;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
